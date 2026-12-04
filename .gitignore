@@ -1,0 +1,10 @@
+*
+!/.gitignore
+!/.gitattributes
+!/.github/
+!/.github/**
+!/Src/
+!/Src/**
+!/Res/
+!/Res/**
+/Src/target/

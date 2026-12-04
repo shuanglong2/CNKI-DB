@@ -1,0 +1,78 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Src
+          cache-on-failure: true
+          prefix-key: v1-win-x64-release
+
+      - name: format
+        working-directory: Src
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+
+      - name: cache upx
+        id: upx
+        uses: actions/cache@v4
+        with:
+          path: upx-bin
+          key: upx-4.2.4-win64
+
+      - name: download upx
+        if: steps.upx.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force upx-bin | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/upx/upx/releases/download/v4.2.4/upx-4.2.4-win64.zip" -OutFile upx.zip
+          Expand-Archive upx.zip -DestinationPath upx-tmp
+          Copy-Item upx-tmp\upx-4.2.4-win64\upx.exe upx-bin\upx.exe
+
+      - name: release
+        working-directory: Src
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_INCREMENTAL: "0"
+        run: cargo build --release
+
+      - name: compress
+        shell: pwsh
+        run: .\upx-bin\upx.exe --lzma -o cnki-db.exe Src\target\release\cnki-db.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cnki-db-win-x64
+          path: cnki-db.exe
+          if-no-files-found: error
+
+  release-cache:
+    needs: build
+    if: success()
+    runs-on: ubuntu-latest
+    steps:
+      - name: release actions cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh cache list --limit 200 --json id --jq '.[].id' | while read -r id; do
+            [ -n "$id" ] || continue
+            gh cache delete "$id" || true
+          done

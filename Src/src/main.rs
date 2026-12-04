@@ -1,0 +1,68 @@
+mod captcha;
+mod clean;
+mod download;
+mod error;
+mod http;
+mod jar;
+mod logbuf;
+mod meta;
+mod mineru;
+mod paper;
+mod paths;
+mod pg;
+mod search;
+mod session;
+mod store;
+mod throttle;
+mod tui;
+mod worker;
+
+use std::path::Path;
+
+use crate::error::{Error, Result};
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    if std::env::args().any(|arg| arg == "--check") {
+        check().await?;
+        return Ok(());
+    }
+    let db = store::open()?;
+    store::recover(&db)?;
+    let worker_db = db.clone();
+    tokio::spawn(async move {
+        worker::run(worker_db).await;
+    });
+    tui::run(db).await
+}
+
+async fn check() -> Result<()> {
+    let root = paths::runtime_dir();
+    for name in ["common.json", "common.onnx", "common_det.onnx"] {
+        let path = root.join(name);
+        let len = std::fs::metadata(&path)
+            .map_err(|_| Error::msg(format!("缺少运行目录中的 {}", path.display())))?
+            .len();
+        if len == 0 {
+            return Err(Error::msg(format!("{} 是空文件", path.display())));
+        }
+        println!("model {name} {len}");
+    }
+    let db = store::open()?;
+    store::recover(&db)?;
+    println!("sqlite {}", root.join("state.sqlite").display());
+    let url = std::env::var("CNKI_PG_URL").unwrap_or_default();
+    if url.trim().is_empty() {
+        return Err(Error::msg("没有 CNKI_PG_URL"));
+    }
+    let pg = pg::Pg::connect(url.trim()).await?;
+    let name = pg.ping().await?;
+    println!("postgres {name}");
+    println!("tmp {}", paths::tmp_dir()?.display());
+    println!("data {}", paths::data_dir()?.display());
+    if !Path::new(&root).is_dir() {
+        return Err(Error::msg("运行目录无效"));
+    }
+    println!("ok");
+    Ok(())
+}

@@ -1,0 +1,40 @@
+[package]
+name = "cnki-db"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "本地镜像知网指定期刊"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+incremental = false
+
+[dependencies]
+aes = "0.8"
+base64 = "0.22"
+cipher = { version = "0.4", features = ["block-padding"] }
+ddddocr = { package = "ddddocr-tract", version = "0.1.0", default-features = false }
+ecb = "0.1"
+form_urlencoded = "1"
+httpdate = "1"
+image = "0.25"
+ratatui = "0.29"
+regex = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+scraper = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+thiserror = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync"] }
+tokio-postgres = "0.7"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+wreq = "0.16"
+wreq-util = { version = "0.2", features = ["emulation"] }
+zip = "2"
