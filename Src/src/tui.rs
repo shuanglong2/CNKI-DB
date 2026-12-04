@@ -12,9 +12,16 @@ use crate::logbuf;
 use crate::store::{self, Db, QueueItem, QueueKind, SYNC_MD, SYNC_NOPDF};
 use crate::worker;
 
+enum FormKind {
+    Journal,
+    Years,
+}
+
 struct Form {
     active: bool,
-    url: String,
+    kind: FormKind,
+    text: String,
+    navi_url: String,
 }
 
 pub async fn run(db: Db) -> Result<()> {
@@ -23,7 +30,9 @@ pub async fn run(db: Db) -> Result<()> {
     let mut selected = 0usize;
     let mut form = Form {
         active: false,
-        url: String::new(),
+        kind: FormKind::Journal,
+        text: String::new(),
+        navi_url: String::new(),
     };
     loop {
         let journals = store::journals(&db)?;
@@ -56,10 +65,10 @@ pub async fn run(db: Db) -> Result<()> {
                     match key.code {
                         KeyCode::Esc => form.active = false,
                         KeyCode::Backspace => {
-                            form.url.pop();
+                            form.text.pop();
                         }
                         KeyCode::Enter => submit(&db, &mut form),
-                        KeyCode::Char(ch) => form.url.push(ch),
+                        KeyCode::Char(ch) => push_char(&mut form, ch),
                         _ => {}
                     }
                     continue;
@@ -68,18 +77,26 @@ pub async fn run(db: Db) -> Result<()> {
                     KeyCode::Char('q') | KeyCode::Esc => break,
                     KeyCode::Char('a') => {
                         form.active = true;
-                        form.url.clear();
+                        form.kind = FormKind::Journal;
+                        form.text.clear();
                     }
                     KeyCode::Char('s') => {
                         let next = !paused;
                         store::set_paused(&db, next)?;
                         logbuf::line(if next { "同步已暂停" } else { "开始同步" });
                     }
-                    KeyCode::Char('f') | KeyCode::Char('i') => {
+                    KeyCode::Char('f') => {
                         if let Some(row) = journals.get(selected) {
-                            let full = matches!(key.code, KeyCode::Char('f'));
-                            worker::request_scan(row.navi_url.clone(), full);
-                            logbuf::line(if full { "已安排全量扫描" } else { "已安排增量扫描" });
+                            form.active = true;
+                            form.kind = FormKind::Years;
+                            form.text.clear();
+                            form.navi_url = row.navi_url.clone();
+                        }
+                    }
+                    KeyCode::Char('i') => {
+                        if let Some(row) = journals.get(selected) {
+                            worker::request_scan(row.navi_url.clone(), None);
+                            logbuf::line("已安排增量扫描");
                         }
                     }
                     KeyCode::Char('r') => {
@@ -113,28 +130,80 @@ pub async fn run(db: Db) -> Result<()> {
 }
 
 fn submit(db: &Db, form: &mut Form) {
-    let url = extract_url(&form.url);
-    if url.is_empty() {
-        logbuf::line("请粘贴期刊导航链接");
+    match form.kind {
+        FormKind::Journal => {
+            let url = extract_url(&form.text);
+            if url.is_empty() {
+                logbuf::line("请粘贴期刊导航链接");
+                return;
+            }
+            match store::add_journal(db, &url) {
+                Ok(()) => {
+                    logbuf::line("已添加期刊, 按 f 指定年份全量扫描, 或 i 增量扫描");
+                    form.active = false;
+                    form.text.clear();
+                }
+                Err(err) => logbuf::line(err.to_string()),
+            }
+        }
+        FormKind::Years => {
+            let Some((from_year, to_year)) = parse_years(&form.text) else {
+                logbuf::line("年份写成 2024 或 2018-2024");
+                return;
+            };
+            worker::request_scan(form.navi_url.clone(), Some((from_year, to_year)));
+            let span = if from_year == to_year {
+                format!("{from_year}")
+            } else {
+                format!("{from_year}-{to_year}")
+            };
+            logbuf::line(format!("已安排全量扫描 {span}"));
+            form.active = false;
+            form.text.clear();
+        }
+    }
+}
+
+fn parse_years(text: &str) -> Option<(i32, i32)> {
+    let years = text
+        .split(|ch: char| !ch.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .map(|part| part.parse::<i32>())
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .ok()?;
+    let (from_year, to_year) = match years.as_slice() {
+        [year] => (*year, *year),
+        [from_year, to_year] => (*from_year, *to_year),
+        _ => return None,
+    };
+    if !(1900..=2100).contains(&from_year) || !(1900..=2100).contains(&to_year) {
+        return None;
+    }
+    if from_year <= to_year {
+        Some((from_year, to_year))
+    } else {
+        Some((to_year, from_year))
+    }
+}
+
+fn push_char(form: &mut Form, ch: char) {
+    let limit = match form.kind {
+        FormKind::Journal => 1000,
+        FormKind::Years => 24,
+    };
+    if form.text.chars().count() >= limit {
         return;
     }
-    match store::add_journal(db, &url) {
-        Ok(()) => {
-            logbuf::line("已添加期刊, 按 f 全量扫描或 i 增量扫描");
-            form.active = false;
-            form.url.clear();
-        }
-        Err(err) => logbuf::line(err.to_string()),
+    if matches!(form.kind, FormKind::Years) && !(ch.is_ascii_digit() || matches!(ch, '-' | ' ' | '~' | ',')) {
+        return;
     }
+    form.text.push(ch);
 }
 
 fn push_url(form: &mut Form, text: &str) {
     for ch in text.chars() {
-        if form.url.chars().count() >= 1000 {
-            break;
-        }
         if !ch.is_control() {
-            form.url.push(ch);
+            push_char(form, ch);
         }
     }
 }
@@ -223,22 +292,26 @@ fn draw(
         chunks[3],
     );
     frame.render_widget(
-        Paragraph::new("a 添加  f 全量扫描  i 增量扫描  s 暂停或继续  r 重试失败  d 删除  q 退出")
+        Paragraph::new("a 添加  f 指定年份全量  i 增量扫描  s 暂停或继续  r 重试失败  d 删除  q 退出")
             .wrap(Wrap { trim: false }),
         chunks[4],
     );
     if form.active {
         let popup = centered(area, 72, 5);
         frame.render_widget(Clear, popup);
-        let body = if form.url.is_empty() {
-            "粘贴 https://navi.cnki.net/knavi/detail?p=...".to_string()
+        let (title, placeholder) = match form.kind {
+            FormKind::Journal => ("期刊导航链接", "粘贴 https://navi.cnki.net/knavi/detail?p=..."),
+            FormKind::Years => ("全量扫描年份", "2024 或 2018-2024"),
+        };
+        let body = if form.text.is_empty() {
+            placeholder.to_string()
         } else {
-            form.url.clone()
+            form.text.clone()
         };
         frame.render_widget(
             Paragraph::new(body)
                 .wrap(Wrap { trim: false })
-                .block(Block::bordered().title("期刊导航链接")),
+                .block(Block::bordered().title(title)),
             popup,
         );
     }

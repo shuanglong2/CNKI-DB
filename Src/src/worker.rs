@@ -22,7 +22,7 @@ pub enum Stage {
 
 pub struct ScanRequest {
     pub navi_url: String,
-    pub full: bool,
+    pub years: Option<(i32, i32)>,
 }
 
 static SCAN_TX: std::sync::OnceLock<mpsc::UnboundedSender<ScanRequest>> = std::sync::OnceLock::new();
@@ -31,20 +31,18 @@ pub fn bind_scan(tx: mpsc::UnboundedSender<ScanRequest>) {
     let _ = SCAN_TX.set(tx);
 }
 
-pub fn request_scan(navi_url: String, full: bool) {
+pub fn request_scan(navi_url: String, years: Option<(i32, i32)>) {
     let Some(tx) = SCAN_TX.get() else {
         logbuf::line("扫描通道还没有就绪");
         return;
     };
-    if tx.send(ScanRequest { navi_url, full }).is_err() {
+    if tx.send(ScanRequest { navi_url, years }).is_err() {
         logbuf::line("扫描任务没有送出");
     }
 }
 
 pub async fn scan_loop(db: Db, mut rx: mpsc::UnboundedReceiver<ScanRequest>) {
     while let Some(req) = rx.recv().await {
-        let mode = if req.full { "全量" } else { "增量" };
-        logbuf::line(format!("开始{mode}扫描"));
         if let Err(err) = scan_one(&db, &req).await {
             logbuf::line(format!("扫描失败: {err}"));
         }
@@ -81,12 +79,19 @@ pub async fn run_stage(db: Db, stage: Stage) {
 }
 
 async fn scan_one(db: &Db, req: &ScanRequest) -> Result<()> {
-    let min_year = if req.full {
-        None
+    let (from_year, to_year) = if let Some((from_year, to_year)) = req.years {
+        let span = if from_year == to_year {
+            format!("{from_year}")
+        } else {
+            format!("{from_year}-{to_year}")
+        };
+        logbuf::line(format!("开始全量扫描 {span}"));
+        (Some(from_year), Some(to_year))
     } else {
-        store::max_year(db, &req.navi_url)?
+        logbuf::line("开始增量扫描");
+        (store::max_year(db, &req.navi_url)?, None)
     };
-    let catalog = crate::catalog::collect(&req.navi_url, min_year).await?;
+    let catalog = crate::catalog::collect(&req.navi_url, from_year, to_year).await?;
     store::bind_journal(db, &req.navi_url, &catalog.pykm, &catalog.name)?;
     let added = store::upsert_papers(db, &catalog.pykm, &catalog.papers)?;
     logbuf::line(format!(

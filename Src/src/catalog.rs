@@ -29,7 +29,7 @@ pub struct Catalog {
     pub papers: Vec<ListedPaper>,
 }
 
-pub async fn collect(navi_url: &str, min_year: Option<i32>) -> Result<Catalog> {
+pub async fn collect(navi_url: &str, from_year: Option<i32>, to_year: Option<i32>) -> Result<Catalog> {
     session::check_login().await?;
     let first = navi_text(navi_url, navi_url, None).await?;
     let (mut pykm, mut name) = identity(&first.body, &first.url)?;
@@ -65,7 +65,11 @@ pub async fn collect(navi_url: &str, min_year: Option<i32>) -> Result<Catalog> {
             htmls.push(page.body);
         }
     }
-    for page_idx in 1..6 {
+    let page_limit = if from_year.is_some() || to_year.is_some() { 40 } else { 8 };
+    for page_idx in 1..page_limit {
+        if span_covered(&issues, from_year, to_year) {
+            break;
+        }
         let url = format!("https://navi.cnki.net/knavi/journals/{pykm}/yearList?pageIdx={page_idx}&pcode=CJFD");
         let Ok(page) = navi_text(&url, navi_url, None).await else {
             break;
@@ -85,11 +89,20 @@ pub async fn collect(navi_url: &str, min_year: Option<i32>) -> Result<Catalog> {
         let marks: usize = htmls.iter().map(|html| html.matches("No.").count()).sum();
         return Err(Error::msg(format!("{name} 没有解析到年期列表 (No. 出现 {marks} 次)")));
     }
-    if let Some(min) = min_year {
-        issues.retain(|issue| issue.year >= min);
-    }
+    issues.retain(|issue| {
+        from_year.is_none_or(|year| issue.year >= year) && to_year.is_none_or(|year| issue.year <= year)
+    });
     if issues.is_empty() {
-        logbuf::line(format!("{name} 没有比已入库更新的年期"));
+        let span = match (from_year, to_year) {
+            (Some(from), Some(to)) if from == to => format!("{from} 年"),
+            (Some(from), Some(to)) => format!("{from}-{to}"),
+            _ => String::new(),
+        };
+        if span.is_empty() {
+            logbuf::line(format!("{name} 没有比已入库更新的年期"));
+        } else {
+            logbuf::line(format!("{name} 在 {span} 没有年期"));
+        }
         return Ok(Catalog {
             pykm,
             name,
@@ -444,6 +457,21 @@ fn default_year_issue(year: i32, issue: &str) -> String {
 fn find_year(text: &str) -> Option<i32> {
     let re = Regex::new(r"(19|20)\d{2}").expect("year");
     re.find(text).and_then(|item| item.as_str().parse().ok()).filter(|year| (1900..=2100).contains(year))
+}
+
+fn span_covered(issues: &[IssueRef], from_year: Option<i32>, to_year: Option<i32>) -> bool {
+    if from_year.is_none() && to_year.is_none() {
+        return false;
+    }
+    let Some((min, max)) = issues.iter().fold(None, |span, issue| {
+        Some(match span {
+            Some((min, max)) => (min.min(issue.year), max.max(issue.year)),
+            None => (issue.year, issue.year),
+        })
+    }) else {
+        return false;
+    };
+    from_year.is_none_or(|year| min <= year) && to_year.is_none_or(|year| max >= year)
 }
 
 fn merge_issues(into: &mut Vec<IssueRef>, extra: Vec<IssueRef>) {
