@@ -115,7 +115,9 @@ async fn execute(
         method,
         url: url.to_string(),
         referer: referer.to_string(),
-        origin: if ajax {
+        origin: if url.contains("navi.cnki.net") {
+            "https://navi.cnki.net".to_string()
+        } else if ajax {
             "https://kns.cnki.net".to_string()
         } else {
             String::new()
@@ -313,10 +315,28 @@ fn verify_page_url(resp: &CnkiResponse) -> String {
 }
 
 fn prefer_open(open_url: &str, original: &str, captcha_id: &str) -> String {
-    if open_url.starts_with("http://") || open_url.starts_with("https://") {
+    if useful_return(open_url, original) {
         return open_url.to_string();
     }
     append_captcha_id(original, captcha_id)
+}
+
+fn useful_return(open_url: &str, original: &str) -> bool {
+    if !(open_url.starts_with("http://") || open_url.starts_with("https://")) {
+        return false;
+    }
+    let Ok(url) = Url::parse(open_url) else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or("");
+    let path = url.path();
+    if host == "www.cnki.net" || host == "cnki.net" || path == "/" || path.is_empty() {
+        return false;
+    }
+    if original.contains("navi.cnki.net") && !host.contains("navi.cnki.net") {
+        return false;
+    }
+    true
 }
 
 fn append_captcha_id(raw: &str, id: &str) -> String {

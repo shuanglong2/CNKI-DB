@@ -7,4 +7,6 @@
 !/Src/**
 !/Res/
 !/Res/**
+!/.cursor/
+!/.cursor/mcp.json
 /Src/target/

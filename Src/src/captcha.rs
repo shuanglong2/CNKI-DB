@@ -38,10 +38,11 @@ struct Point {
 
 pub async fn pass_click_word(page: &str) -> Result<(String, String)> {
     let (captcha_type, ident, captcha_id, return_url) = parse_verify_page(page)?;
+    if captcha_type == "blockPuzzle" {
+        return pass_slide(page, &ident, &captcha_id, &return_url).await;
+    }
     if !captcha_type.is_empty() && captcha_type != "clickWord" {
-        return Err(Error::msg(format!(
-            "遇到的是 {captcha_type} 验证, 目前只自动通过依次点击文字"
-        )));
+        return Err(Error::msg(format!("遇到的是 {captcha_type} 验证, 目前不能自动通过")));
     }
     let captcha_type = if captcha_type.is_empty() {
         "clickWord"
@@ -62,6 +63,135 @@ pub async fn pass_click_word(page: &str) -> Result<(String, String)> {
         }
     }
     Err(Error::msg(format!("点选验证未通过: {last}")))
+}
+
+async fn pass_slide(page: &str, ident: &str, captcha_id: &str, return_url: &str) -> Result<(String, String)> {
+    let mut last = Error::msg("滑块验证未通过");
+    for attempt in 1..=ATTEMPTS {
+        match slide_once(page, ident, captcha_id, return_url).await {
+            Ok(open) => {
+                logbuf::line("滑块验证已通过");
+                return Ok((open, captcha_id.to_string()));
+            }
+            Err(err) => {
+                logbuf::line(format!("滑块验证第 {attempt} 次未通过: {err}"));
+                last = err;
+            }
+        }
+    }
+    Err(Error::msg(format!("滑块验证未通过: {last}")))
+}
+
+async fn slide_once(page: &str, ident: &str, captcha_id: &str, return_url: &str) -> Result<String> {
+    let body = serde_json::json!({
+        "captchaType": "blockPuzzle",
+        "clientUid": client_uid(),
+        "ident": ident,
+        "captchaId": captcha_id,
+        "ts": now_millis(),
+    });
+    let got = http::post_json_origin(VERIFY_GET, &body.to_string(), page, "https://kns.cnki.net").await?;
+    let resp: Value = serde_json::from_slice(&got.body)
+        .map_err(|_| Error::msg(format!("验证码响应无法解析 (HTTP {})", got.status)))?;
+    if !code_ok(&resp["code"]) || !resp["data"].is_object() {
+        let msg = resp["message"].as_str().unwrap_or("").trim();
+        let msg = if msg.is_empty() { "知网没有返回滑块图片" } else { msg };
+        return Err(Error::msg(msg));
+    }
+    let data = &resp["data"];
+    let background = decode_image(data["originalImageBase64"].as_str().unwrap_or(""))?;
+    let piece = decode_image(data["jigsawImageBase64"].as_str().unwrap_or(""))?;
+    let x = slide_x(&background, &piece)?;
+    let plain = format!(r#"{{"x":{x},"y":5}}"#);
+    let point_json = encrypt_point(&plain, data["secretKey"].as_str().unwrap_or(""))?;
+    let token = data["token"].as_str().unwrap_or("");
+    let check_body = serde_json::json!({
+        "captchaType": "blockPuzzle",
+        "pointJson": point_json,
+        "token": token,
+        "ident": ident,
+        "returnUrl": return_url,
+    });
+    let checked = http::post_json_origin(VERIFY_CHECK, &check_body.to_string(), page, "https://kns.cnki.net").await?;
+    let check: Value = serde_json::from_slice(&checked.body)
+        .map_err(|_| Error::msg(format!("验证结果无法解析 (HTTP {})", checked.status)))?;
+    if !code_ok(&check["code"]) {
+        let msg = check["message"].as_str().unwrap_or("").trim();
+        let msg = if msg.is_empty() { "滑块位置未被接受" } else { msg };
+        return Err(Error::msg(msg));
+    }
+    let mut ret = check["data"]["returnUrl"].as_str().unwrap_or("").trim().to_string();
+    if !ret.is_empty() && !ret.contains("captchaId=") {
+        if ret.contains('?') {
+            ret.push_str("&captchaId=");
+        } else {
+            ret.push_str("?captchaId=");
+        }
+        ret.push_str(captcha_id);
+    }
+    Ok(ret)
+}
+
+fn slide_x(background: &[u8], piece: &[u8]) -> Result<i32> {
+    let bg = image::load_from_memory(background)
+        .map_err(|err| Error::msg(format!("滑块背景无法打开: {err}")))?
+        .to_rgba8();
+    let piece = image::load_from_memory(piece)
+        .map_err(|err| Error::msg(format!("滑块图无法打开: {err}")))?
+        .to_rgba8();
+    let (pw, ph) = piece.dimensions();
+    let (bw, bh) = bg.dimensions();
+    if pw == 0 || ph == 0 || bw <= pw || bh < ph {
+        return Err(Error::msg("滑块图片尺寸无效"));
+    }
+    let mut border = Vec::new();
+    for y in 0..ph {
+        for x in 0..pw {
+            let pixel = piece.get_pixel(x, y);
+            if pixel[3] < 200 {
+                continue;
+            }
+            let lum = (u32::from(pixel[0]) + u32::from(pixel[1]) + u32::from(pixel[2])) / 3;
+            if lum <= 180 || !piece_edge(&piece, x, y) {
+                continue;
+            }
+            border.push((x, y, pixel[0], pixel[1], pixel[2]));
+        }
+    }
+    if border.is_empty() {
+        return Err(Error::msg("滑块图没有可用的边缘"));
+    }
+    let mut best_x = 0i32;
+    let mut best = i64::MAX;
+    for ox in 0..=(bw - pw) {
+        let mut sad = 0i64;
+        for &(x, y, r, g, b) in &border {
+            let pixel = bg.get_pixel(ox + x, y);
+            sad += (i64::from(pixel[0]) - i64::from(r)).abs();
+            sad += (i64::from(pixel[1]) - i64::from(g)).abs();
+            sad += (i64::from(pixel[2]) - i64::from(b)).abs();
+        }
+        if sad < best {
+            best = sad;
+            best_x = ox as i32;
+        }
+    }
+    Ok(best_x)
+}
+
+fn piece_edge(piece: &image::RgbaImage, x: u32, y: u32) -> bool {
+    let (pw, ph) = piece.dimensions();
+    for (dx, dy) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+        let xx = x as i32 + dx;
+        let yy = y as i32 + dy;
+        if xx < 0 || yy < 0 || xx >= pw as i32 || yy >= ph as i32 {
+            return true;
+        }
+        if piece.get_pixel(xx as u32, yy as u32)[3] < 40 {
+            return true;
+        }
+    }
+    false
 }
 
 async fn click_once(

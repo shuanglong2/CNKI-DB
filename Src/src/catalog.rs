@@ -32,19 +32,35 @@ pub struct Catalog {
 pub async fn collect(navi_url: &str, from_year: Option<i32>, to_year: Option<i32>) -> Result<Catalog> {
     session::check_login().await?;
     let first = navi_text(navi_url, navi_url, None).await?;
+    if page_missing(&first.body) {
+        return Err(Error::msg(format!("导航页不存在: {}", first.url)));
+    }
     let (mut pykm, mut name) = identity(&first.body, &first.url)?;
+    let mut time = hidden_value(&first.body, "time");
+    let mut pcode = hidden_value(&first.body, "pCode");
     let mut htmls = vec![first.body];
     let detail = format!("https://navi.cnki.net/knavi/journals/{pykm}/detail");
     if let Ok(page) = navi_text(&detail, navi_url, None).await {
-        if let Ok((code, found)) = identity(&page.body, &page.url) {
-            if code != pykm && pykm_from_path(&page.url).is_some() {
-                pykm = code;
+        if !page_missing(&page.body) {
+            if let Ok((code, found)) = identity(&page.body, &page.url) {
+                if pykm_from_input(&page.body).is_some() || (code != pykm && pykm_from_path(&page.url).is_some()) {
+                    pykm = code;
+                }
+                if !found.is_empty() {
+                    name = found;
+                }
             }
-            if !found.is_empty() {
-                name = found;
+            if time.is_empty() {
+                time = hidden_value(&page.body, "time");
             }
+            if pcode.is_empty() {
+                pcode = hidden_value(&page.body, "pCode");
+            }
+            htmls.push(page.body);
         }
-        htmls.push(page.body);
+    }
+    if pcode.is_empty() {
+        pcode = "CJFD,CCJD".to_string();
     }
     if name.is_empty() {
         name = pykm.clone();
@@ -53,38 +69,40 @@ pub async fn collect(navi_url: &str, from_year: Option<i32>, to_year: Option<i32
     for html in &htmls {
         merge_issues(&mut issues, parse_issues(html));
     }
-    if issues.is_empty() {
-        let posted = navi_text(
-            &format!("https://navi.cnki.net/knavi/journals/{pykm}/yearList"),
-            navi_url,
-            Some("pcode=CJFD"),
-        )
-        .await;
-        if let Ok(page) = posted {
-            merge_issues(&mut issues, parse_issues(&page.body));
-            htmls.push(page.body);
-        }
-    }
     let page_limit = if from_year.is_some() || to_year.is_some() { 40 } else { 8 };
-    for page_idx in 1..page_limit {
+    for page_idx in 0..page_limit {
         if span_covered(&issues, from_year, to_year) {
             break;
         }
-        let url = format!("https://navi.cnki.net/knavi/journals/{pykm}/yearList?pageIdx={page_idx}&pcode=CJFD");
-        let Ok(page) = navi_text(&url, navi_url, None).await else {
+        let form = format!("pIdx={page_idx}&time={}&isEpublish=0&pcode={}", enc(&time), enc(&pcode));
+        let url = format!("https://navi.cnki.net/knavi/journals/{pykm}/yearList");
+        let Ok(page) = navi_text(&url, navi_url, Some(&form)).await else {
             break;
         };
+        if page_missing(&page.body) {
+            htmls.push(page.body);
+            break;
+        }
         let before = issues.len();
         merge_issues(&mut issues, parse_issues(&page.body));
+        htmls.push(page.body);
         if issues.len() == before {
             break;
         }
     }
     if issues.is_empty() {
-        if let Some(html) = htmls.last() {
-            if let Ok(dir) = paths::tmp_dir() {
+        if let Ok(dir) = paths::tmp_dir() {
+            if let Some(html) = htmls.first() {
+                let _ = std::fs::write(dir.join("navi-first.html"), html);
+            }
+            if let Some(html) = htmls.last() {
                 let _ = std::fs::write(dir.join("navi-last.html"), html);
             }
+        }
+        if htmls.iter().any(|html| page_missing(html)) {
+            return Err(Error::msg(format!(
+                "{name} 的年期接口不存在 (pykm {pykm}, 需要带 time 的 yearList)"
+            )));
         }
         let marks: usize = htmls.iter().map(|html| html.matches("No.").count()).sum();
         return Err(Error::msg(format!("{name} 没有解析到年期列表 (No. 出现 {marks} 次)")));
@@ -164,7 +182,7 @@ async fn fetch_issue(pykm: &str, issue: &IssueRef, referer: &str) -> Result<Vec<
 async fn first_issue_page(pykm: &str, issue: &IssueRef, referer: &str) -> Result<(i32, String)> {
     let mut last_body = String::new();
     let mut last_err = None;
-    for candidate in 1..=3 {
+    for candidate in [2_i32, 1, 3] {
         match request_issue(pykm, issue, 0, referer, candidate).await {
             Ok(body) => {
                 if !parse_papers(&body, issue).is_empty() {
@@ -195,7 +213,7 @@ async fn request_issue(pykm: &str, issue: &IssueRef, page: i32, referer: &str, m
         }
         2 => {
             let url = format!("https://navi.cnki.net/knavi/journals/{pykm}/papers");
-            let form = format!("yearIssue={year_issue}&pageIdx={page}&pcode=CJFD");
+            let form = format!("yearIssue={year_issue}&pageIdx={page}&isEpublish=0&pcode=CJFD,CCJD");
             Ok(navi_text(&url, referer, Some(&form)).await?.body)
         }
         _ => {
@@ -247,12 +265,36 @@ async fn send(url: &str, referer: &str, form: Option<&str>) -> Result<CnkiRespon
 }
 
 fn identity(html: &str, page_url: &str) -> Result<(String, String)> {
-    let pykm = pykm_from_path(page_url)
+    let pykm = pykm_from_input(html)
+        .or_else(|| pykm_from_path(page_url))
         .or_else(|| pykm_of(html))
         .or_else(|| pykm_of(page_url))
         .ok_or_else(|| Error::msg("没有从导航页解析到期刊代码"))?;
     let name = name_of(html).unwrap_or_default();
     Ok((pykm, name))
+}
+
+fn pykm_from_input(html: &str) -> Option<String> {
+    let code = hidden_value(html, "pykm").to_ascii_uppercase();
+    valid_pykm(&code).then_some(code)
+}
+
+fn hidden_value(html: &str, id: &str) -> String {
+    let patterns = [
+        format!(r#"(?i)<input\b[^>]*\bid\s*=\s*["']{id}["'][^>]*\bvalue\s*=\s*["']([^"']*)["']"#),
+        format!(r#"(?i)<input\b[^>]*\bvalue\s*=\s*["']([^"']*)["'][^>]*\bid\s*=\s*["']{id}["']"#),
+    ];
+    for pattern in patterns {
+        let re = Regex::new(&pattern).expect("input");
+        if let Some(cap) = re.captures(html) {
+            return cap[1].trim().to_string();
+        }
+    }
+    String::new()
+}
+
+fn page_missing(html: &str) -> bool {
+    html.contains("页面不存在") || html.contains("已被删除")
 }
 
 fn pykm_from_path(url: &str) -> Option<String> {
@@ -282,7 +324,7 @@ fn pykm_of(text: &str) -> Option<String> {
 fn valid_pykm(code: &str) -> bool {
     const SKIP: &[&str] = &[
         "DETAIL", "INDEX", "PAPERS", "YEARLIST", "KNAVI", "SEARCH", "CJFD", "CJFQ", "CCJD", "JOURNAL", "JOURNALS",
-        "ARTICLE", "ABSTRACT",
+        "ARTICLE", "ABSTRACT", "TYPE", "VALUE", "INPUT", "TITLE", "NAME", "CLASS",
     ];
     (2..=16).contains(&code.len()) && code.chars().all(|ch| ch.is_ascii_alphanumeric()) && !SKIP.contains(&code)
 }
@@ -306,7 +348,11 @@ fn name_of(html: &str) -> Option<String> {
 
 fn good_name(text: &str) -> bool {
     let count = text.chars().count();
-    (2..=40).contains(&count) && !text.contains("安全验证") && !text.contains("登录") && text != "中国知网"
+    (2..=40).contains(&count)
+        && !text.contains("安全验证")
+        && !text.contains("登录")
+        && text != "中国知网"
+        && text != "出版来源导航"
 }
 
 fn parse_issues(html: &str) -> Vec<IssueRef> {
@@ -354,7 +400,7 @@ fn issue_from_anchor(year: i32, anchor: ElementRef) -> Option<IssueRef> {
     let value = anchor.attr("value").unwrap_or("").trim().to_string();
     let href = anchor.attr("href").unwrap_or("");
     let from_href = query_param(href, "yearIssue");
-    let year_issue = if !value.is_empty() && value.chars().count() < 24 {
+    let year_issue = if !value.is_empty() && value.chars().count() < 512 {
         value
     } else {
         from_href
