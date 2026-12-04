@@ -186,31 +186,74 @@ fn result_from(info: &PaperInfo) -> DownloadResult {
 
 pub async fn fetch_pdf(pdf_url: &str, referer: &str, task: &paths::TaskDir) -> Result<Vec<u8>> {
     throttle::wait_pdf().await;
+    let mut refreshed = false;
+    let mut rotated = false;
+    loop {
+        match fetch_pdf_once(pdf_url, referer, refreshed).await? {
+            Once::Pdf(body) => return Ok(body),
+            Once::Relogin => refreshed = true,
+            Once::Rotate if !rotated => {
+                let name = http::reset_fingerprint()?;
+                logbuf::line(format!("下载结果不是 PDF, 已重置浏览器指纹 {name}"));
+                rotated = true;
+            }
+            Once::Rotate => return Err(Error::msg("更换浏览器指纹后下载结果仍不是 PDF")),
+            Once::Fail(resp) => {
+                task.write("download.bin", &resp.body)?;
+                return Err(explain(resp.status, &resp.body));
+            }
+        }
+    }
+}
+
+enum Once {
+    Pdf(Vec<u8>),
+    Relogin,
+    Rotate,
+    Fail(http::CnkiResponse),
+}
+
+async fn fetch_pdf_once(pdf_url: &str, referer: &str, mut refreshed: bool) -> Result<Once> {
     let mut url = pdf_url.to_string();
     let mut referer = referer.to_string();
-    let mut refreshed = false;
     for _hop in 0..4 {
         let resp = http::get_limited(&url, &referer, PDF_LIMIT).await?;
         if resp.status == 200 && is_pdf(&resp.body) {
-            return Ok(resp.body);
+            return Ok(Once::Pdf(resp.body));
         }
         let sample = &resp.body[..resp.body.len().min(12000)];
         let text = String::from_utf8_lossy(sample);
         if !refreshed && too_fast(&text) {
             logbuf::line("下载过于频繁, 正在重新登录后再试");
             session::refresh().await?;
-            refreshed = true;
-            continue;
+            return Ok(Once::Relogin);
         }
         if let Some(next) = next_pdf_url(&text, &url) {
-            referer = std::mem::take(&mut url);
+            referer = url;
             url = next;
             continue;
         }
-        task.write("download.bin", &resp.body)?;
-        return Err(explain(resp.status, &resp.body));
+        if suspect_fingerprint(&text) {
+            return Ok(Once::Rotate);
+        }
+        return Ok(Once::Fail(resp));
     }
     Err(Error::msg("下载跳转次数过多"))
+}
+
+fn suspect_fingerprint(text: &str) -> bool {
+    if text.contains("未订购")
+        || text.contains("没有订购")
+        || text.contains("没有 PDF")
+        || text.contains("5042")
+        || text.contains("5055")
+    {
+        return false;
+    }
+    if too_fast(text) || text.contains("已被系统禁止") || text.contains("禁止继续下载") {
+        return false;
+    }
+    true
 }
 
 fn too_fast(text: &str) -> bool {

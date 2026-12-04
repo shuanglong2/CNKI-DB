@@ -1,33 +1,80 @@
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use url::Url;
 use wreq::redirect::Policy;
 use wreq::Client;
-use wreq_util::emulate::{Emulation, Profile};
+use wreq_util::emulate::{Emulation, Platform, Profile};
 
 use crate::captcha;
 use crate::error::{Error, Result};
 use crate::logbuf;
 use crate::session;
-use crate::throttle::{wait_turn, USER_AGENT};
+use crate::throttle::wait_turn;
 
-pub struct CnkiResponse {
-    pub status: u16,
-    pub url: String,
-    pub location: String,
-    pub body: Vec<u8>,
+struct Finger {
+    name: &'static str,
+    profile: Profile,
+    user_agent: &'static str,
+    sec_ch_ua: &'static str,
 }
 
-fn client() -> Result<&'static Client> {
-    static CLIENT: OnceLock<Client> = OnceLock::new();
-    if let Some(client) = CLIENT.get() {
-        return Ok(client);
-    }
+const FINGERS: &[Finger] = &[
+    Finger {
+        name: "Chrome131",
+        profile: Profile::Chrome131,
+        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        sec_ch_ua: "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"",
+    },
+    Finger {
+        name: "Chrome136",
+        profile: Profile::Chrome136,
+        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
+        sec_ch_ua: "\"Google Chrome\";v=\"136\", \"Chromium\";v=\"136\", \"Not_A Brand\";v=\"24\"",
+    },
+    Finger {
+        name: "Chrome140",
+        profile: Profile::Chrome140,
+        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+        sec_ch_ua: "\"Google Chrome\";v=\"140\", \"Chromium\";v=\"140\", \"Not_A Brand\";v=\"24\"",
+    },
+    Finger {
+        name: "Chrome144",
+        profile: Profile::Chrome144,
+        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        sec_ch_ua: "\"Google Chrome\";v=\"144\", \"Chromium\";v=\"144\", \"Not_A Brand\";v=\"24\"",
+    },
+    Finger {
+        name: "Edge131",
+        profile: Profile::Edge131,
+        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
+        sec_ch_ua: "\"Microsoft Edge\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"",
+    },
+];
+
+struct Live {
+    index: usize,
+    client: Arc<Client>,
+}
+
+struct Snap {
+    client: Arc<Client>,
+    user_agent: &'static str,
+    sec_ch_ua: &'static str,
+}
+
+fn gate() -> &'static Mutex<Option<Live>> {
+    static GATE: Mutex<Option<Live>> = Mutex::new(None);
+    &GATE
+}
+
+fn build(index: usize) -> Result<Arc<Client>> {
+    let finger = &FINGERS[index];
     let emulation = Emulation::builder()
-        .profile(Profile::Chrome131)
+        .profile(finger.profile)
+        .platform(Platform::Windows)
         .http2(false)
         .build();
     let built = Client::builder()
@@ -38,7 +85,43 @@ fn client() -> Result<&'static Client> {
         .connect_timeout(Duration::from_secs(20))
         .build()
         .map_err(|err| Error::msg(format!("HTTP 客户端初始化失败: {err}")))?;
-    Ok(CLIENT.get_or_init(|| built))
+    Ok(Arc::new(built))
+}
+
+fn snap() -> Result<Snap> {
+    let mut guard = gate().lock().unwrap_or_else(|err| err.into_inner());
+    if guard.is_none() {
+        *guard = Some(Live {
+            index: 0,
+            client: build(0)?,
+        });
+    }
+    let live = guard.as_ref().unwrap();
+    let finger = &FINGERS[live.index];
+    Ok(Snap {
+        client: Arc::clone(&live.client),
+        user_agent: finger.user_agent,
+        sec_ch_ua: finger.sec_ch_ua,
+    })
+}
+
+pub fn reset_fingerprint() -> Result<&'static str> {
+    captcha::reset_client_uid();
+    let mut guard = gate().lock().unwrap_or_else(|err| err.into_inner());
+    let next = match guard.as_ref() {
+        Some(live) => (live.index + 1) % FINGERS.len(),
+        None => 1,
+    };
+    let client = build(next)?;
+    *guard = Some(Live { index: next, client });
+    Ok(FINGERS[next].name)
+}
+
+pub struct CnkiResponse {
+    pub status: u16,
+    pub url: String,
+    pub location: String,
+    pub body: Vec<u8>,
 }
 
 pub async fn get(url: &str, referer: &str) -> Result<CnkiResponse> {
@@ -163,7 +246,7 @@ async fn round_trip(req: &Prepared) -> Result<CnkiResponse> {
     wait_turn().await;
     let url = Url::parse(&req.url).map_err(|err| Error::msg(format!("URL 无效: {err}")))?;
     let cookie = session::header_for(&url);
-    let client = client()?;
+    let snap = snap()?;
     let method = match req.method {
         "POST" => wreq::Method::POST,
         _ => wreq::Method::GET,
@@ -173,15 +256,12 @@ async fn round_trip(req: &Prepared) -> Result<CnkiResponse> {
     } else {
         "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
     };
-    let mut builder = client.request(method, url.as_str());
+    let mut builder = snap.client.request(method, url.as_str());
     builder = builder
-        .header("User-Agent", USER_AGENT)
+        .header("User-Agent", snap.user_agent)
         .header("Accept", accept)
         .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-        .header(
-            "Sec-Ch-Ua",
-            "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"",
-        )
+        .header("Sec-Ch-Ua", snap.sec_ch_ua)
         .header("Sec-Ch-Ua-Mobile", "?0")
         .header("Sec-Ch-Ua-Platform", "\"Windows\"");
     let referer = if req.referer.is_empty() {

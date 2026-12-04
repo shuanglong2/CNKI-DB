@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -337,9 +337,22 @@ fn code_ok(code: &Value) -> bool {
     }
 }
 
-fn client_uid() -> &'static str {
-    static UID: OnceLock<String> = OnceLock::new();
-    UID.get_or_init(|| uuid::Uuid::new_v4().to_string())
+fn client_uid() -> String {
+    let mut uid = uid_slot().lock().unwrap_or_else(|err| err.into_inner());
+    if uid.is_empty() {
+        *uid = uuid::Uuid::new_v4().to_string();
+    }
+    uid.clone()
+}
+
+pub fn reset_client_uid() {
+    let mut uid = uid_slot().lock().unwrap_or_else(|err| err.into_inner());
+    *uid = uuid::Uuid::new_v4().to_string();
+}
+
+fn uid_slot() -> &'static Mutex<String> {
+    static UID: Mutex<String> = Mutex::new(String::new());
+    &UID
 }
 
 fn now_millis() -> i64 {
