@@ -194,7 +194,9 @@ pub async fn fetch_pdf(pdf_url: &str, referer: &str, task: &paths::TaskDir) -> R
             Once::Relogin => refreshed = true,
             Once::Rotate if !rotated => {
                 let name = http::reset_fingerprint()?;
-                logbuf::line(format!("下载结果不是 PDF, 已重置浏览器指纹 {name}"));
+                session::refresh().await?;
+                let school = session::institution();
+                logbuf::line(format!("下载结果不是 PDF, 已更换指纹 {name} 并重新 IP 登录 {school}"));
                 rotated = true;
             }
             Once::Rotate => return Err(Error::msg("更换浏览器指纹后下载结果仍不是 PDF")),
