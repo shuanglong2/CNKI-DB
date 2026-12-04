@@ -57,7 +57,9 @@ pub async fn run(db: Db) -> Result<()> {
                 KeyCode::Esc => form.active = false,
                 KeyCode::Tab | KeyCode::Down => form.field = (form.field + 1) % 4,
                 KeyCode::Up => form.field = (form.field + 3) % 4,
-                KeyCode::Backspace => current_field(&mut form).pop(),
+                KeyCode::Backspace => {
+                    current_field(&mut form).pop();
+                }
                 KeyCode::Enter => {
                     match store::add_subscription(
                         &db,

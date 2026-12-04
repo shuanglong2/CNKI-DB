@@ -10,7 +10,7 @@ use crate::logbuf;
 use crate::mineru::{self, ConvertJob};
 use crate::paper;
 use crate::paths::{self, TaskDir};
-use crate::pg::{self, ImageMeta, Pg};
+use crate::pg::{ImageMeta, Pg};
 use crate::search::{self, Paper};
 use crate::session;
 use crate::store::{self, Article, Db, ScanJob};
@@ -354,7 +354,7 @@ async fn store_markdown(db: &Db, pg: &mut Pg, article: &Article, md_path: &str) 
         &images,
     )
     .await?;
-    let stage = if clean::configured() { "clean" } else { "done" };
+    let stage = if clean::configured().is_some() { "clean" } else { "done" };
     let status = if stage == "done" { "done" } else { "pending" };
     store::set_stage(db, &article.href, stage, status, None)?;
     logbuf::line(format!("Markdown {} 图 {}", article.filename, images.len()));
