@@ -1,5 +1,5 @@
 mod captcha;
-mod clean;
+mod catalog;
 mod download;
 mod error;
 mod http;
@@ -29,10 +29,18 @@ async fn main() -> Result<()> {
     }
     let db = store::open()?;
     store::recover(&db)?;
-    let worker_db = db.clone();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    worker::bind_scan(tx);
+    let scan_db = db.clone();
     tokio::spawn(async move {
-        worker::run(worker_db).await;
+        worker::scan_loop(scan_db, rx).await;
     });
+    for stage in [worker::Stage::Meta, worker::Stage::Pdf, worker::Stage::Mineru] {
+        let worker_db = db.clone();
+        tokio::spawn(async move {
+            worker::run_stage(worker_db, stage).await;
+        });
+    }
     tui::run(db).await
 }
 
@@ -50,7 +58,7 @@ async fn check() -> Result<()> {
     }
     let db = store::open()?;
     store::recover(&db)?;
-    println!("sqlite {}", root.join("state.sqlite").display());
+    println!("sqlite {}", paths::meta_db().display());
     let url = std::env::var("CNKI_PG_URL").unwrap_or_default();
     if url.trim().is_empty() {
         return Err(Error::msg("没有 CNKI_PG_URL"));

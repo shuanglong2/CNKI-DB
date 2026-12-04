@@ -1,8 +1,9 @@
 use std::io::{Cursor, Read};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use regex::Regex;
 use serde::Deserialize;
 use sha1::{Digest, Sha1};
 use wreq::redirect::Policy;
@@ -15,7 +16,6 @@ const API: &str = "https://mineru.net";
 const POLL_EVERY: Duration = Duration::from_secs(5);
 const POLL_TIMES: u32 = 120;
 const ZIP_LIMIT: usize = 200 << 20;
-const IMAGE_LIMIT: u64 = 40 << 20;
 
 pub struct MarkdownExport {
     pub path: String,
@@ -104,7 +104,7 @@ fn token() -> Result<String> {
     let value = value.trim().to_string();
     if value.is_empty() {
         return Err(Error::msg(
-            "没有 MINERU_TOKEN. 在 MCP 环境变量里设置 MinerU 精确解析 Token",
+            "没有 MINERU_TOKEN",
         ));
     }
     Ok(value)
@@ -336,50 +336,29 @@ fn unpack(bytes: &[u8], dir: &Path) -> Result<MarkdownExport> {
             markdown_at = Some((index, name));
         }
     }
-    let Some((md_index, md_name)) = markdown_at else {
+    let Some((md_index, _)) = markdown_at else {
         return Err(Error::msg("压缩包里没有 full.md"));
     };
-    let base = md_name
-        .rsplit_once('/')
-        .map(|(parent, _)| format!("{parent}/"))
-        .unwrap_or_default();
     let markdown = read_entry(&mut archive, md_index)?;
     let text = String::from_utf8(markdown)
         .map_err(|err| Error::msg(format!("full.md 不是 UTF-8: {err}")))?;
+    let text = plain_markdown(&text);
     let md_path = dir.join("paper.md");
     std::fs::write(&md_path, &text).map_err(|err| Error::msg(format!("写 paper.md 失败: {err}")))?;
-    let images_prefix = format!("{base}images/");
-    let mut images = 0i32;
-    for index in 0..archive.len() {
-        let mut file = archive
-            .by_index(index)
-            .map_err(|err| Error::msg(format!("读取压缩包失败: {err}")))?;
-        let name = file.name().replace('\\', "/");
-        if file.enclosed_name().is_none() || name.ends_with('/') || !name.starts_with(&images_prefix) {
-            continue;
-        }
-        let rel = &name[base.len()..];
-        let Some(dest) = under(dir, rel) else {
-            continue;
-        };
-        if file.size() > IMAGE_LIMIT {
-            return Err(Error::msg(format!("图片过大: {rel}")));
-        }
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|err| Error::msg(format!("创建图片目录失败: {err}")))?;
-        }
-        let mut buf = Vec::new();
-        file.read_to_end(&mut buf)
-            .map_err(|err| Error::msg(format!("读取图片失败: {err}")))?;
-        std::fs::write(&dest, buf).map_err(|err| Error::msg(format!("写图片失败: {err}")))?;
-        images += 1;
-    }
     Ok(MarkdownExport {
         path: md_path.to_string_lossy().into_owned(),
-        images,
+        images: 0,
         text_chars: i32::try_from(text.chars().count()).unwrap_or(i32::MAX),
     })
+}
+
+pub fn plain_markdown(text: &str) -> String {
+    static IMAGE: OnceLock<Regex> = OnceLock::new();
+    static TAG: OnceLock<Regex> = OnceLock::new();
+    let image = IMAGE.get_or_init(|| Regex::new(r"!\[([^\]]*)\]\([^)]*\)").expect("image"));
+    let tag = TAG.get_or_init(|| Regex::new(r"(?i)<img\b[^>]*>").expect("img"));
+    let with_alt = image.replace_all(text, "$1");
+    tag.replace_all(&with_alt, "").into_owned()
 }
 
 fn read_entry(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, index: usize) -> Result<Vec<u8>> {
@@ -393,14 +372,6 @@ fn read_entry(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, index: usize) -> Res
     file.read_to_end(&mut buf)
         .map_err(|err| Error::msg(format!("读取 full.md 失败: {err}")))?;
     Ok(buf)
-}
-
-fn under(dir: &Path, rel: &str) -> Option<PathBuf> {
-    let rel = Path::new(rel);
-    if rel.is_absolute() || rel.components().any(|part| matches!(part, Component::ParentDir)) {
-        return None;
-    }
-    Some(dir.join(rel))
 }
 
 fn clip(text: &str) -> String {

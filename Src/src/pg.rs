@@ -7,14 +7,6 @@ pub struct Pg {
     client: Client,
 }
 
-pub struct ImageMeta {
-    pub name: String,
-    pub rel_path: String,
-    pub mime: String,
-    pub sha256: String,
-    pub byte_size: i64,
-}
-
 impl Pg {
     pub async fn connect(url: &str) -> Result<Self> {
         let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls)
@@ -169,7 +161,6 @@ impl Pg {
         filename: &str,
         markdown: &str,
         headings: &[String],
-        images: &[ImageMeta],
     ) -> Result<()> {
         let tx = self.client.transaction().await?;
         tx.execute(
@@ -186,25 +177,6 @@ impl Pg {
             &[&pykm, &dbcode, &filename],
         )
         .await?;
-        for (index, image) in images.iter().enumerate() {
-            let seq = seq_of(index);
-            tx.execute(
-                "INSERT INTO paper_images (pykm, dbcode, filename, seq, name, rel_path, mime, sha256, byte_size)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-                &[
-                    &pykm,
-                    &dbcode,
-                    &filename,
-                    &seq,
-                    &image.name,
-                    &image.rel_path,
-                    &image.mime,
-                    &image.sha256,
-                    &image.byte_size,
-                ],
-            )
-            .await?;
-        }
         tx.commit().await?;
         Ok(())
     }

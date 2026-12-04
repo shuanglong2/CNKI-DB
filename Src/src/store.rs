@@ -6,89 +6,89 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::error::{Error, Result};
 use crate::paths;
 
+pub const SYNC_META: &str = "元数据";
+pub const SYNC_PDF: &str = "PDF";
+pub const SYNC_MD: &str = "Markdown";
+pub const SYNC_PG: &str = "入库";
+pub const SYNC_NOPDF: &str = "无PDF";
+
 #[derive(Clone)]
 pub struct Db(Arc<Mutex<Connection>>);
 
-pub struct SubRow {
+pub struct JournalRow {
+    pub navi_url: String,
     pub pykm: String,
     pub name: String,
-    pub year_from: i32,
-    pub year_to: i32,
     pub total: i64,
-    pub done: i64,
+    pub stored: i64,
     pub failed: i64,
-    pub scan_failed: i64,
 }
 
-pub struct JobRow {
-    pub title: String,
-    pub pykm: String,
+pub struct QueueItem {
     pub year: i32,
-    pub stage: String,
-    pub status: String,
-    pub last_error: String,
-}
-
-pub struct Article {
-    pub href: String,
-    pub pykm: String,
-    pub year: i32,
+    pub issue: String,
     pub title: String,
-    pub dbcode: String,
-    pub filename: String,
-    pub stage: String,
+    pub error: String,
+    pub busy: bool,
+    pub sync: String,
 }
 
-pub struct ScanJob {
+pub struct PaperJob {
     pub pykm: String,
     pub name: String,
+    pub paper_id: String,
     pub year: i32,
-    pub next_page: i32,
+    pub issue: String,
+    pub title: String,
+    pub href: String,
+    pub dbcode: String,
+    pub sync: String,
+}
+
+pub struct Finish {
+    pub sync: String,
+    pub error: String,
+    pub title: Option<String>,
+    pub year: Option<i32>,
+    pub issue: Option<String>,
+    pub dbcode: Option<String>,
+    pub href: Option<String>,
+}
+
+pub enum QueueKind {
+    Meta,
+    Pdf,
+    Mineru,
+}
+
+pub struct ListedPaper {
+    pub paper_id: String,
+    pub year: i32,
+    pub issue: String,
+    pub title: String,
+    pub href: String,
+    pub dbcode: String,
 }
 
 pub fn open() -> Result<Db> {
-    let path = paths::runtime_dir().join("state.sqlite");
-    let conn = Connection::open(path)?;
+    let conn = Connection::open(paths::meta_db())?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.execute_batch(
         "
-        CREATE TABLE IF NOT EXISTS meta (
+        CREATE TABLE IF NOT EXISTS app (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS subscription (
-            pykm TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            year_from INTEGER NOT NULL,
-            year_to INTEGER NOT NULL,
-            created_at INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS scan (
-            pykm TEXT NOT NULL,
-            year INTEGER NOT NULL,
-            next_page INTEGER NOT NULL,
-            total_page INTEGER,
-            status TEXT NOT NULL,
-            last_error TEXT,
-            PRIMARY KEY (pykm, year)
-        );
-        CREATE TABLE IF NOT EXISTS article (
-            href TEXT PRIMARY KEY,
-            pykm TEXT NOT NULL,
-            year INTEGER,
-            title TEXT NOT NULL DEFAULT '',
-            dbcode TEXT,
-            filename TEXT,
-            stage TEXT NOT NULL,
-            status TEXT NOT NULL,
-            attempts INTEGER NOT NULL DEFAULT 0,
-            lease_until INTEGER,
-            last_error TEXT,
+        CREATE TABLE IF NOT EXISTS journals (
+            navi_url TEXT PRIMARY KEY,
+            pykm TEXT,
+            name TEXT NOT NULL DEFAULT '',
             updated_at INTEGER NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS article_queue ON article (status, stage, updated_at);
-        INSERT INTO meta (key, value) VALUES ('paused', '1') ON CONFLICT (key) DO NOTHING;
+        CREATE UNIQUE INDEX IF NOT EXISTS journals_pykm
+            ON journals(pykm) WHERE pykm IS NOT NULL AND pykm != '';
+        INSERT INTO app (key, value) VALUES ('paused', '1') ON CONFLICT (key) DO NOTHING;
         ",
     )?;
     Ok(Db(Arc::new(Mutex::new(conn))))
@@ -96,14 +96,9 @@ pub fn open() -> Result<Db> {
 
 pub fn recover(db: &Db) -> Result<()> {
     with(db, |conn| {
-        conn.execute(
-            "UPDATE article SET status = 'pending', lease_until = NULL WHERE status = 'running'",
-            [],
-        )?;
-        conn.execute(
-            "UPDATE scan SET status = 'pending' WHERE status = 'running'",
-            [],
-        )?;
+        for name in paper_tables(conn)? {
+            conn.execute(&format!("UPDATE {name} SET busy = 0 WHERE busy != 0"), [])?;
+        }
         Ok(())
     })
 }
@@ -111,9 +106,8 @@ pub fn recover(db: &Db) -> Result<()> {
 pub fn is_paused(db: &Db) -> Result<bool> {
     with(db, |conn| {
         let value: String = conn
-            .query_row("SELECT value FROM meta WHERE key = 'paused'", [], |row| row.get(0))
-            .optional()?
-            .unwrap_or_else(|| "1".to_string());
+            .query_row("SELECT value FROM app WHERE key = 'paused'", [], |row| row.get(0))
+            .unwrap_or_else(|_| "1".to_string());
         Ok(value != "0")
     })
 }
@@ -122,378 +116,475 @@ pub fn set_paused(db: &Db, paused: bool) -> Result<()> {
     let value = if paused { "1" } else { "0" };
     with(db, |conn| {
         conn.execute(
-            "INSERT INTO meta (key, value) VALUES ('paused', ?1)
-             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-            params![value],
+            "INSERT INTO app (key, value) VALUES ('paused', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [value],
         )?;
         Ok(())
     })
 }
 
-pub fn subscriptions(db: &Db) -> Result<Vec<SubRow>> {
-    with(db, |conn| {
-        let mut stmt = conn.prepare(
-            "SELECT s.pykm, s.name, s.year_from, s.year_to,
-                (SELECT count(*) FROM article a WHERE a.pykm = s.pykm),
-                (SELECT count(*) FROM article a WHERE a.pykm = s.pykm AND a.status = 'done'),
-                (SELECT count(*) FROM article a WHERE a.pykm = s.pykm AND a.status = 'failed'),
-                (SELECT count(*) FROM scan c WHERE c.pykm = s.pykm AND c.status = 'failed')
-             FROM subscription s
-             ORDER BY s.pykm",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(SubRow {
-                pykm: row.get(0)?,
-                name: row.get(1)?,
-                year_from: row.get(2)?,
-                year_to: row.get(3)?,
-                total: row.get(4)?,
-                done: row.get(5)?,
-                failed: row.get(6)?,
-                scan_failed: row.get(7)?,
-            })
-        })?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Error::from)
-    })
-}
-
-pub fn jobs(db: &Db) -> Result<Vec<JobRow>> {
-    with(db, |conn| {
-        let mut stmt = conn.prepare(
-            "SELECT title, pykm, coalesce(year, 0), stage, status, coalesce(last_error, '')
-             FROM article
-             WHERE status IN ('pending', 'running', 'failed')
-             ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'failed' THEN 1 ELSE 2 END,
-                      updated_at DESC
-             LIMIT 40",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(JobRow {
-                title: row.get(0)?,
-                pykm: row.get(1)?,
-                year: row.get(2)?,
-                stage: row.get(3)?,
-                status: row.get(4)?,
-                last_error: row.get(5)?,
-            })
-        })?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Error::from)
-    })
-}
-
-pub fn add_subscription(db: &Db, pykm: &str, name: &str, year_from: i32, year_to: i32) -> Result<()> {
-    let pykm = pykm.trim().to_ascii_uppercase();
-    let name = name.trim();
-    if !pykm_ok(&pykm) {
-        return Err(Error::msg("期刊代码需要 2 到 32 位字母, 数字或下划线"));
-    }
-    if name.is_empty() {
-        return Err(Error::msg("期刊名不能为空"));
-    }
-    if !(1900..=2100).contains(&year_from) || !(1900..=2100).contains(&year_to) || year_from > year_to {
-        return Err(Error::msg("年份范围无效"));
-    }
-    if year_to - year_from > 39 {
-        return Err(Error::msg("一次最多订阅 40 年"));
+pub fn add_journal(db: &Db, navi_url: &str) -> Result<()> {
+    let navi_url = navi_url.trim();
+    if !navi_url.contains("cnki.net") {
+        return Err(Error::msg("需要知网期刊导航链接"));
     }
     with(db, |conn| {
-        let now = now_secs();
-        conn.execute(
-            "INSERT INTO subscription (pykm, name, year_from, year_to, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (pykm) DO UPDATE SET
-                name = excluded.name,
-                year_from = excluded.year_from,
-                year_to = excluded.year_to",
-            params![pykm, name, year_from, year_to, now],
+        let inserted = conn.execute(
+            "INSERT INTO journals (navi_url, pykm, name, updated_at) VALUES (?1, NULL, '', ?2)
+             ON CONFLICT(navi_url) DO NOTHING",
+            params![navi_url, now()],
         )?;
-        for year in year_from..=year_to {
-            conn.execute(
-                "INSERT INTO scan (pykm, year, next_page, status) VALUES (?1, ?2, 1, 'pending')
-                 ON CONFLICT (pykm, year) DO NOTHING",
-                params![pykm, year],
-            )?;
+        if inserted == 0 {
+            return Err(Error::msg("这个期刊链接已经在列表里"));
         }
         Ok(())
     })
 }
 
-pub fn delete_subscription(db: &Db, pykm: &str) -> Result<()> {
+pub fn delete_journal(db: &Db, navi_url: &str) -> Result<()> {
     with(db, |conn| {
-        conn.execute(
-            "DELETE FROM article WHERE pykm = ?1 AND status != 'done'",
-            params![pykm],
-        )?;
-        conn.execute("DELETE FROM scan WHERE pykm = ?1", params![pykm])?;
-        conn.execute("DELETE FROM subscription WHERE pykm = ?1", params![pykm])?;
-        Ok(())
-    })
-}
-
-pub fn retry_failed(db: &Db) -> Result<()> {
-    let now = now_secs();
-    with(db, |conn| {
-        conn.execute(
-            "UPDATE article
-             SET status = 'pending', last_error = NULL, lease_until = NULL, updated_at = ?1
-             WHERE status = 'failed'",
-            params![now],
-        )?;
-        conn.execute(
-            "UPDATE scan SET status = 'pending', last_error = NULL WHERE status = 'failed'",
-            [],
-        )?;
-        Ok(())
-    })
-}
-
-pub fn pending_count(db: &Db) -> Result<i64> {
-    with(db, |conn| {
-        let count: i64 = conn.query_row(
-            "SELECT count(*) FROM article WHERE status = 'pending'",
-            [],
-            |row| row.get(0),
-        )?;
-        Ok(count)
-    })
-}
-
-pub fn next_scan(db: &Db) -> Result<Option<ScanJob>> {
-    with(db, |conn| {
-        let row = conn
+        let pykm: Option<String> = conn
             .query_row(
-                "SELECT sc.pykm, su.name, sc.year, sc.next_page
-                 FROM scan sc
-                 JOIN subscription su ON su.pykm = sc.pykm
-                 WHERE sc.status = 'pending'
-                 ORDER BY sc.year, sc.pykm
-                 LIMIT 1",
-                [],
-                |row| {
-                    Ok(ScanJob {
-                        pykm: row.get(0)?,
-                        name: row.get(1)?,
-                        year: row.get(2)?,
-                        next_page: row.get(3)?,
-                    })
-                },
+                "SELECT coalesce(pykm, '') FROM journals WHERE navi_url = ?1",
+                [navi_url],
+                |row| row.get(0),
             )
             .optional()?;
-        Ok(row)
-    })
-}
-
-pub fn advance_scan(db: &Db, pykm: &str, year: i32, next_page: i32, total_page: i32, status: &str, error: Option<&str>) -> Result<()> {
-    with(db, |conn| {
-        conn.execute(
-            "UPDATE scan
-             SET next_page = ?1, total_page = ?2, status = ?3, last_error = ?4
-             WHERE pykm = ?5 AND year = ?6",
-            params![next_page, total_page, status, error, pykm, year],
-        )?;
-        Ok(())
-    })
-}
-
-pub fn hold_scan(db: &Db, pykm: &str, year: i32, error: &str) -> Result<()> {
-    with(db, |conn| {
-        conn.execute(
-            "UPDATE scan SET status = 'pending', last_error = ?1 WHERE pykm = ?2 AND year = ?3",
-            params![error, pykm, year],
-        )?;
-        Ok(())
-    })
-}
-
-pub fn insert_article(db: &Db, href: &str, pykm: &str, year: i32, title: &str) -> Result<bool> {
-    let now = now_secs();
-    with(db, |conn| {
-        conn.execute(
-            "INSERT INTO article (href, pykm, year, title, stage, status, updated_at)
-             VALUES (?1, ?2, ?3, ?4, 'meta', 'pending', ?5)
-             ON CONFLICT (href) DO UPDATE SET
-                status = 'pending',
-                stage = 'pdf',
-                last_error = NULL,
-                updated_at = excluded.updated_at
-             WHERE article.status = 'skipped' AND article.stage = 'pdf'",
-            params![href, pykm, year, title, now],
-        )?;
-        Ok(conn.changes() > 0)
-    })
-}
-
-pub fn count_year(db: &Db, pykm: &str, year: i32) -> Result<i64> {
-    with(db, |conn| {
-        let count: i64 = conn.query_row(
-            "SELECT count(*) FROM article WHERE pykm = ?1 AND year = ?2",
-            params![pykm, year],
-            |row| row.get(0),
-        )?;
-        Ok(count)
-    })
-}
-
-pub fn claim_one(db: &Db) -> Result<Option<Article>> {
-    let now = now_secs();
-    let lease = now + 180;
-    with(db, |conn| {
-        conn.execute("BEGIN IMMEDIATE", [])?;
-        let found = match conn
-            .query_row(
-                "SELECT href, pykm, coalesce(year, 0), title, coalesce(dbcode, ''), coalesce(filename, ''), stage
-                 FROM article
-                 WHERE status = 'pending' AND stage IN ('meta', 'pdf', 'clean')
-                 ORDER BY CASE stage WHEN 'pdf' THEN 0 WHEN 'meta' THEN 1 ELSE 2 END, updated_at
-                 LIMIT 1",
-                [],
-                |row| {
-                    Ok(Article {
-                        href: row.get(0)?,
-                        pykm: row.get(1)?,
-                        year: row.get(2)?,
-                        title: row.get(3)?,
-                        dbcode: row.get(4)?,
-                        filename: row.get(5)?,
-                        stage: row.get(6)?,
-                    })
-                },
-            )
-            .optional()
-        {
-            Ok(value) => value,
-            Err(err) => {
-                let _ = conn.execute("ROLLBACK", []);
-                return Err(err.into());
-            }
+        let Some(pykm) = pykm else {
+            return Ok(());
         };
-        let Some(article) = found else {
-            conn.execute("ROLLBACK", [])?;
-            return Ok(None);
-        };
-        conn.execute(
-            "UPDATE article
-             SET status = 'running', lease_until = ?1, attempts = attempts + 1, updated_at = ?2
-             WHERE href = ?3",
-            params![lease, now, article.href],
-        )?;
-        conn.execute("COMMIT", [])?;
-        Ok(Some(article))
-    })
-}
-
-pub fn claim_mineru(db: &Db, limit: usize) -> Result<Vec<Article>> {
-    let now = now_secs();
-    let lease = now + 1200;
-    with(db, |conn| {
-        conn.execute("BEGIN IMMEDIATE", [])?;
-        let articles = match (|| -> Result<Vec<Article>> {
-            let mut stmt = conn.prepare(
-                "SELECT href, pykm, coalesce(year, 0), title, coalesce(dbcode, ''), coalesce(filename, ''), stage
-                 FROM article
-                 WHERE status = 'pending' AND stage = 'mineru'
-                   AND coalesce(filename, '') != '' AND coalesce(dbcode, '') != ''
-                 ORDER BY updated_at
-                 LIMIT ?1",
+        if !pykm.is_empty() {
+            let others: i64 = conn.query_row(
+                "SELECT count(*) FROM journals WHERE pykm = ?1 AND navi_url != ?2",
+                params![pykm, navi_url],
+                |row| row.get(0),
             )?;
-            let rows = stmt.query_map(params![limit as i64], |row| {
-                Ok(Article {
-                    href: row.get(0)?,
-                    pykm: row.get(1)?,
-                    year: row.get(2)?,
-                    title: row.get(3)?,
-                    dbcode: row.get(4)?,
-                    filename: row.get(5)?,
-                    stage: row.get(6)?,
+            if others == 0 {
+                let table = table_name(&pykm)?;
+                conn.execute_batch(&format!("DROP TABLE IF EXISTS {table}"))?;
+            }
+        }
+        conn.execute("DELETE FROM journals WHERE navi_url = ?1", [navi_url])?;
+        Ok(())
+    })
+}
+
+pub fn journals(db: &Db) -> Result<Vec<JournalRow>> {
+    with(db, |conn| {
+        let mut stmt = conn.prepare(
+            "SELECT navi_url, coalesce(pykm, ''), name FROM journals ORDER BY updated_at DESC, navi_url",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut listed = Vec::new();
+        for row in rows {
+            listed.push(row?);
+        }
+        drop(stmt);
+        let mut out = Vec::new();
+        for (navi_url, pykm, name) in listed {
+            let (total, stored, failed) = counts(conn, &pykm)?;
+            out.push(JournalRow {
+                navi_url,
+                pykm,
+                name,
+                total,
+                stored,
+                failed,
+            });
+        }
+        Ok(out)
+    })
+}
+
+pub fn queue(db: &Db, kind: QueueKind) -> Result<(i64, Vec<QueueItem>)> {
+    let filter = match kind {
+        QueueKind::Meta => "sync = ''",
+        QueueKind::Pdf => "sync IN ('元数据', '无PDF')",
+        QueueKind::Mineru => "sync IN ('PDF', 'Markdown')",
+    };
+    with(db, |conn| {
+        let mut total = 0i64;
+        let mut items = Vec::new();
+        for name in paper_tables(conn)? {
+            let count: i64 = conn.query_row(&format!("SELECT count(*) FROM {name} WHERE {filter}"), [], |row| row.get(0))?;
+            total += count;
+            let mut stmt = conn.prepare(&format!(
+                "SELECT year, issue, title, error, busy, sync FROM {name}
+                 WHERE {filter}
+                 ORDER BY year DESC, paper_id DESC
+                 LIMIT 40"
+            ))?;
+            let rows = stmt.query_map([], |row| {
+                Ok(QueueItem {
+                    year: row.get(0)?,
+                    issue: row.get(1)?,
+                    title: row.get(2)?,
+                    error: row.get(3)?,
+                    busy: row.get::<_, i64>(4)? != 0,
+                    sync: row.get(5)?,
                 })
             })?;
-            let articles = rows.collect::<std::result::Result<Vec<_>, _>>()?;
-            drop(stmt);
-            Ok(articles)
-        })() {
-            Ok(articles) => articles,
-            Err(err) => {
-                let _ = conn.execute("ROLLBACK", []);
-                return Err(err);
+            for row in rows {
+                items.push(row?);
             }
-        };
-        if articles.is_empty() {
-            conn.execute("ROLLBACK", [])?;
-            return Ok(articles);
         }
-        for article in &articles {
+        items.sort_by(|a, b| b.year.cmp(&a.year).then_with(|| b.issue.cmp(&a.issue)));
+        items.truncate(40);
+        Ok((total, items))
+    })
+}
+
+pub fn max_year(db: &Db, navi_url: &str) -> Result<Option<i32>> {
+    with(db, |conn| {
+        let pykm: Option<String> = conn
+            .query_row(
+                "SELECT coalesce(pykm, '') FROM journals WHERE navi_url = ?1",
+                [navi_url],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(pykm) = pykm.filter(|item| !item.is_empty()) else {
+            return Ok(None);
+        };
+        let table = table_name(&pykm)?;
+        if !table_exists(conn, &table)? {
+            return Ok(None);
+        }
+        let year: Option<i32> = conn.query_row(&format!("SELECT max(year) FROM {table}"), [], |row| row.get(0))?;
+        Ok(year.filter(|item| *item > 0))
+    })
+}
+
+pub fn bind_journal(db: &Db, navi_url: &str, pykm: &str, name: &str) -> Result<()> {
+    let pykm = check_pykm(pykm)?;
+    let name = name.trim();
+    with(db, |conn| {
+        let current: Option<String> = conn
+            .query_row(
+                "SELECT coalesce(pykm, '') FROM journals WHERE navi_url = ?1",
+                [navi_url],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(current) = current else {
+            return Err(Error::msg("请先添加期刊链接"));
+        };
+        if current.is_empty() {
+            let taken: i64 = conn.query_row(
+                "SELECT count(*) FROM journals WHERE pykm = ?1",
+                [&pykm],
+                |row| row.get(0),
+            )?;
+            if taken > 0 {
+                return Err(Error::msg(format!("{pykm} 已经绑定在别的期刊链接上")));
+            }
+        } else if current != pykm {
+            return Err(Error::msg(format!("这个链接已经绑定 {current}, 这次解析到 {pykm}")));
+        }
+        conn.execute(
+            "UPDATE journals SET pykm = ?1, name = CASE WHEN ?2 = '' THEN name ELSE ?2 END, updated_at = ?3
+             WHERE navi_url = ?4",
+            params![pykm, name, now(), navi_url],
+        )?;
+        create_paper_table(conn, &pykm)?;
+        Ok(())
+    })
+}
+
+pub fn upsert_papers(db: &Db, pykm: &str, papers: &[ListedPaper]) -> Result<i64> {
+    let table = table_name(pykm)?;
+    with(db, |conn| {
+        create_paper_table(conn, pykm)?;
+        let before = table_count(conn, &table)?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let inserted = (|| -> Result<()> {
+            for paper in papers {
+                conn.execute(
+                    &format!(
+                        "INSERT INTO {table} (paper_id, year, issue, title, href, dbcode)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                         ON CONFLICT(paper_id) DO UPDATE SET
+                            year = excluded.year,
+                            issue = excluded.issue,
+                            title = excluded.title,
+                            href = excluded.href,
+                            dbcode = excluded.dbcode"
+                    ),
+                    params![
+                        paper.paper_id,
+                        paper.year,
+                        paper.issue,
+                        paper.title,
+                        paper.href,
+                        paper.dbcode
+                    ],
+                )?;
+            }
+            Ok(())
+        })();
+        if inserted.is_ok() {
+            conn.execute_batch("COMMIT")?;
+        } else {
+            let _ = conn.execute_batch("ROLLBACK");
+            inserted?;
+        }
+        let after = table_count(conn, &table)?;
+        Ok(after - before)
+    })
+}
+
+pub fn claim(db: &Db, stages: &[&str]) -> Result<Option<PaperJob>> {
+    let conn = lock(db)?;
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let result = claim_in(&conn, stages);
+    if result.is_ok() {
+        conn.execute_batch("COMMIT")?;
+    } else {
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+    result
+}
+
+pub fn complete(db: &Db, pykm: &str, paper_id: &str, finish: &Finish) -> Result<()> {
+    let table = table_name(pykm)?;
+    with(db, |conn| {
+        conn.execute(
+            &format!(
+                "UPDATE {table} SET
+                    sync = ?1,
+                    error = ?2,
+                    busy = 0,
+                    title = coalesce(?3, title),
+                    year = coalesce(?4, year),
+                    issue = coalesce(?5, issue),
+                    dbcode = coalesce(?6, dbcode),
+                    href = coalesce(?7, href)
+                 WHERE paper_id = ?8"
+            ),
+            params![
+                finish.sync,
+                finish.error,
+                finish.title,
+                finish.year,
+                finish.issue,
+                finish.dbcode,
+                finish.href,
+                paper_id
+            ],
+        )?;
+        Ok(())
+    })
+}
+
+pub fn fail(db: &Db, pykm: &str, paper_id: &str, error: &str) -> Result<()> {
+    let table = table_name(pykm)?;
+    let error = clip_err(error);
+    with(db, |conn| {
+        conn.execute(
+            &format!("UPDATE {table} SET busy = 0, error = ?2 WHERE paper_id = ?1"),
+            params![paper_id, error],
+        )?;
+        Ok(())
+    })
+}
+
+pub fn release(db: &Db, pykm: &str, paper_id: &str) -> Result<()> {
+    let table = table_name(pykm)?;
+    with(db, |conn| {
+        conn.execute(&format!("UPDATE {table} SET busy = 0 WHERE paper_id = ?1"), [paper_id])?;
+        Ok(())
+    })
+}
+
+pub fn clear_errors(db: &Db) -> Result<()> {
+    with(db, |conn| {
+        for name in paper_tables(conn)? {
             conn.execute(
-                "UPDATE article
-                 SET status = 'running', lease_until = ?1, attempts = attempts + 1, updated_at = ?2
-                 WHERE href = ?3",
-                params![lease, now, article.href],
+                &format!(
+                    "UPDATE {name} SET error = '', busy = 0,
+                     sync = CASE WHEN sync = '无PDF' THEN '元数据' ELSE sync END
+                     WHERE error != '' OR sync = '无PDF'"
+                ),
+                [],
             )?;
         }
-        conn.execute("COMMIT", [])?;
-        Ok(articles)
-    })
-}
-
-pub fn save_identity(db: &Db, href: &str, dbcode: &str, filename: &str, year: i32, title: &str) -> Result<()> {
-    let now = now_secs();
-    with(db, |conn| {
-        conn.execute(
-            "UPDATE article
-             SET dbcode = ?1, filename = ?2, year = ?3, title = ?4,
-                 stage = 'pdf', status = 'pending', last_error = NULL,
-                 lease_until = NULL, updated_at = ?5
-             WHERE href = ?6",
-            params![dbcode, filename, year, title, now, href],
-        )?;
         Ok(())
     })
 }
 
-pub fn set_stage(db: &Db, href: &str, stage: &str, status: &str, error: Option<&str>) -> Result<()> {
-    let now = now_secs();
-    with(db, |conn| {
+fn claim_in(conn: &Connection, stages: &[&str]) -> Result<Option<PaperJob>> {
+    let journals = journal_keys(conn)?;
+    for (pykm, name) in journals {
+        let table = table_name(&pykm)?;
+        if !table_exists(conn, &table)? {
+            continue;
+        }
+        for stage in stages {
+            if let Some(job) = claim_one(conn, &table, &pykm, &name, stage)? {
+                return Ok(Some(job));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn claim_one(conn: &Connection, table: &str, pykm: &str, name: &str, stage: &str) -> Result<Option<PaperJob>> {
+    let found = {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT paper_id, year, issue, title, href, dbcode, sync FROM {table}
+             WHERE sync = ?1 AND busy = 0 AND error = ''
+             ORDER BY year DESC, paper_id DESC
+             LIMIT 1"
+        ))?;
+        let mut rows = stmt.query(params![stage])?;
+        if let Some(row) = rows.next()? {
+            Some(PaperJob {
+                pykm: pykm.to_string(),
+                name: if name.is_empty() { pykm.to_string() } else { name.to_string() },
+                paper_id: row.get(0)?,
+                year: row.get(1)?,
+                issue: row.get(2)?,
+                title: row.get(3)?,
+                href: row.get(4)?,
+                dbcode: row.get(5)?,
+                sync: row.get(6)?,
+            })
+        } else {
+            None
+        }
+    };
+    if let Some(job) = &found {
         conn.execute(
-            "UPDATE article
-             SET stage = ?1, status = ?2, last_error = ?3, lease_until = NULL, updated_at = ?4
-             WHERE href = ?5",
-            params![stage, status, error, now, href],
+            &format!("UPDATE {table} SET busy = 1 WHERE paper_id = ?1"),
+            [&job.paper_id],
         )?;
-        Ok(())
-    })
+    }
+    Ok(found)
 }
 
-pub fn journal_name(db: &Db, pykm: &str) -> Result<String> {
-    with(db, |conn| {
-        let name = conn
-            .query_row(
-                "SELECT name FROM subscription WHERE pykm = ?1",
-                params![pykm],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .unwrap_or_else(|| pykm.to_string());
-        Ok(name)
-    })
+fn journal_keys(conn: &Connection) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT pykm, name FROM journals
+         WHERE pykm IS NOT NULL AND pykm != ''
+         ORDER BY updated_at DESC",
+    )?;
+    let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
 }
 
-fn with<T>(db: &Db, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-    let conn = db.0.lock().unwrap_or_else(|err| err.into_inner());
-    f(&conn)
+fn counts(conn: &Connection, pykm: &str) -> Result<(i64, i64, i64)> {
+    if pykm.is_empty() {
+        return Ok((0, 0, 0));
+    }
+    let table = table_name(pykm)?;
+    if !table_exists(conn, &table)? {
+        return Ok((0, 0, 0));
+    }
+    let row = conn.query_row(
+        &format!(
+            "SELECT count(*),
+                    count(CASE WHEN sync = '入库' THEN 1 END),
+                    count(CASE WHEN error != '' THEN 1 END)
+             FROM {table}"
+        ),
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    Ok(row)
 }
 
-fn now_secs() -> i64 {
+fn create_paper_table(conn: &Connection, pykm: &str) -> Result<()> {
+    let table = table_name(pykm)?;
+    conn.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS {table} (
+            paper_id TEXT PRIMARY KEY,
+            year INTEGER NOT NULL,
+            issue TEXT NOT NULL,
+            title TEXT NOT NULL,
+            href TEXT NOT NULL,
+            dbcode TEXT NOT NULL,
+            sync TEXT NOT NULL DEFAULT '',
+            error TEXT NOT NULL DEFAULT '',
+            busy INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE INDEX IF NOT EXISTS idx_{table}_sync ON {table} (sync, busy);"
+    ))?;
+    Ok(())
+}
+
+fn paper_tables(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table'")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let name = row?;
+        if name.starts_with("j_") && name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
+            out.push(name);
+        }
+    }
+    Ok(out)
+}
+
+fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
+    let count: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        [name],
+        |row| row.get(0),
+    )?;
+    Ok(count > 0)
+}
+
+fn table_count(conn: &Connection, table: &str) -> Result<i64> {
+    let count = conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0))?;
+    Ok(count)
+}
+
+fn table_name(pykm: &str) -> Result<String> {
+    Ok(format!("j_{}", check_pykm(pykm)?))
+}
+
+fn check_pykm(pykm: &str) -> Result<String> {
+    let pykm = pykm.trim().to_ascii_uppercase();
+    let ok = (2..=32).contains(&pykm.len())
+        && pykm.chars().next().is_some_and(|ch| ch.is_ascii_alphabetic())
+        && pykm.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+    if !ok {
+        return Err(Error::msg(format!("期刊代码无效: {pykm}")));
+    }
+    Ok(pykm)
+}
+
+fn with<T>(db: &Db, op: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    let conn = lock(db)?;
+    op(&conn)
+}
+
+fn lock(db: &Db) -> Result<std::sync::MutexGuard<'_, Connection>> {
+    db.0.lock().map_err(|_| Error::msg("Meta.db 锁中断"))
+}
+
+fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
+        .map(|item| i64::try_from(item.as_secs()).unwrap_or(i64::MAX))
         .unwrap_or(0)
 }
 
-fn pykm_ok(pykm: &str) -> bool {
-    let mut chars = pykm.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    first.is_ascii_uppercase()
-        && (2..=32).contains(&pykm.len())
-        && chars.all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_')
+fn clip_err(text: &str) -> String {
+    let mut out: String = text.chars().take(240).collect();
+    if text.chars().count() > 240 {
+        out.push_str("...");
+    }
+    out
 }

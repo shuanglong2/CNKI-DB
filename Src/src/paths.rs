@@ -17,6 +17,10 @@ pub fn data_dir() -> Result<PathBuf> {
     ensure(runtime_dir().join("data"))
 }
 
+pub fn meta_db() -> PathBuf {
+    runtime_dir().join("Meta.db")
+}
+
 /// 一次检索或下载独占的临时目录. 不共享, 也不拿锁.
 /// 结束时只删除 `tmp/{uuid}` 这一层, 不会碰到别的任务或 `tmp` 本身.
 pub struct TaskDir {
