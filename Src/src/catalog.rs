@@ -236,8 +236,8 @@ async fn navi_text(url: &str, referer: &str, form: Option<&str>) -> Result<Page>
             other => other?,
         };
         let body = String::from_utf8_lossy(&resp.body).into_owned();
-        if body.contains("<title>安全验证</title>") {
-            return Err(Error::Blocked);
+        if body.contains("<title>安全验证</title>") || body.contains("请完成安全验证") {
+            return Err(Error::msg("人机验证没有通过, 这一页仍然是安全验证"));
         }
         let catalog = body.contains("s-dataList") || body.contains("CataLogContent") || body.contains("filename=");
         if http::looks_like_login(&body) && !catalog {
@@ -259,6 +259,10 @@ async fn send(url: &str, referer: &str, form: Option<&str>) -> Result<CnkiRespon
         http::get(url, referer).await?
     };
     if resp.status == 401 || resp.status == 403 {
+        let text = String::from_utf8_lossy(&resp.body);
+        if text.contains("/verify/") || text.contains("安全验证") || text.contains("-403") {
+            return Err(Error::msg("人机验证没有通过, 接口仍返回访问受限"));
+        }
         return Err(Error::Blocked);
     }
     Ok(resp)

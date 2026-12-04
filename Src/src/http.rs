@@ -10,6 +10,7 @@ use wreq_util::emulate::{Emulation, Profile};
 
 use crate::captcha;
 use crate::error::{Error, Result};
+use crate::logbuf;
 use crate::session;
 use crate::throttle::{wait_turn, USER_AGENT};
 
@@ -248,20 +249,20 @@ fn absorb<'a>(
 }
 
 async fn absorb_inner(req: &Prepared, resp: CnkiResponse) -> Result<CnkiResponse> {
-    if !req.follow || req.depth >= 2 || !is_verify(&resp) {
+    if req.url.contains("verify-api") || !req.follow || req.depth >= 3 {
         return Ok(resp);
     }
-    let page = verify_page_url(&resp);
-    if !page.contains("/verify/home") && !page.contains("captchaType=") {
-        return Err(Error::Blocked);
-    }
+    let Some(page) = challenge_url(&resp) else {
+        return Ok(resp);
+    };
+    logbuf::line("遇到人机验证, 正在识别");
     let (open_url, captcha_id) = captcha::pass_click_word(&page).await?;
     if req.method == "GET" {
         let dest = prefer_open(&open_url, &req.url, &captcha_id);
         return execute("GET", &dest, &req.referer, None, None, true, req.limit, req.depth + 1)
             .await;
     }
-    if open_url.starts_with("http://") || open_url.starts_with("https://") {
+    if useful_return(&open_url, &req.url) {
         let _ = execute(
             "GET",
             &open_url,
@@ -295,23 +296,67 @@ async fn absorb_inner(req: &Prepared, resp: CnkiResponse) -> Result<CnkiResponse
     .await
 }
 
-fn is_verify(resp: &CnkiResponse) -> bool {
-    let body = String::from_utf8_lossy(&resp.body);
-    body.contains("<title>安全验证</title>")
+fn challenge_url(resp: &CnkiResponse) -> Option<String> {
+    let raw = String::from_utf8_lossy(&resp.body);
+    let text = raw.replace("\\/", "/").replace("&amp;", "&");
+    let hinted = resp.status == 401
+        || resp.status == 403
+        || text.contains("安全验证")
+        || text.contains("-403")
+        || resp.location.contains("/verify/")
         || resp.url.contains("/verify/home")
-        || resp.url.contains("captchaType=")
-        || resp.location.contains("/verify/home")
-        || resp.location.contains("captchaType=")
+        || resp.url.contains("captchaType=");
+    if hinted {
+        if let Some(found) = extract_verify(&text) {
+            return Some(absolute_verify(&found, &resp.url));
+        }
+    }
+    if resp.location.contains("/verify/") || resp.location.contains("captchaType=") {
+        return Some(absolute_verify(&resp.location, &resp.url));
+    }
+    if resp.url.contains("/verify/home") || resp.url.contains("captchaType=") {
+        return Some(resp.url.clone());
+    }
+    if text.contains("<title>安全验证</title>") || text.contains("请完成安全验证") {
+        return Some(resp.url.clone());
+    }
+    None
 }
 
-fn verify_page_url(resp: &CnkiResponse) -> String {
-    if resp.url.contains("/verify/home") || resp.url.contains("captchaType=") {
-        return resp.url.clone();
+fn extract_verify(text: &str) -> Option<String> {
+    let idx = text.find("/verify/home").or_else(|| text.find("captchaType="))?;
+    let head = &text[..idx];
+    let start = head.rfind("http").unwrap_or_else(|| head.rfind(['"', '\'']).map(|i| i + 1).unwrap_or(0));
+    let slice = &text[start..];
+    let end = slice
+        .find(['"', '\'', ' ', '<', '>', '\\', '\n', '\r'])
+        .unwrap_or(slice.len());
+    let url = slice[..end].trim().trim_end_matches([',', ';']);
+    if url.contains("/verify/") || url.contains("captchaType=") {
+        Some(url.to_string())
+    } else {
+        None
     }
-    if resp.location.contains("/verify/home") || resp.location.contains("captchaType=") {
-        return resp.location.clone();
+}
+
+fn absolute_verify(raw: &str, base: &str) -> String {
+    let raw = raw.trim();
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        return raw.to_string();
     }
-    resp.url.clone()
+    if raw.starts_with("//") {
+        return format!("https:{raw}");
+    }
+    if let Ok(base) = Url::parse(base) {
+        if let Ok(next) = base.join(raw) {
+            return next.to_string();
+        }
+    }
+    if raw.starts_with('/') {
+        format!("https://kns.cnki.net{raw}")
+    } else {
+        raw.to_string()
+    }
 }
 
 fn prefer_open(open_url: &str, original: &str, captcha_id: &str) -> String {
@@ -358,9 +403,12 @@ fn resolve_location(base: &str, location: &str) -> Result<String> {
 }
 
 pub fn looks_like_verify(body: &str) -> bool {
-    ["滑动验证", "人机验证", "安全验证", "请完成验证", "拖动滑块", "captcha", "verifycode"]
-        .iter()
-        .any(|mark| body.contains(mark))
+    body.contains("<title>安全验证</title>")
+        || body.contains("请完成安全验证")
+        || body.contains("向右滑动完成验证")
+        || body.contains("请依次点击")
+        || body.contains("/verify/home")
+        || body.contains("captchaType=")
 }
 
 pub fn looks_like_login(body: &str) -> bool {
