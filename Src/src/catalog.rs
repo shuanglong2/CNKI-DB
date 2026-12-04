@@ -135,7 +135,7 @@ async fn fetch_issue(pykm: &str, issue: &IssueRef, referer: &str) -> Result<Vec<
     let (mode, first) = first_issue_page(pykm, issue, referer).await?;
     let mut found = Vec::new();
     let mut seen = HashSet::new();
-    let mut absorb = |body: &str, found: &mut Vec<ListedPaper>, seen: &mut HashSet<String>| -> usize {
+    let absorb = |body: &str, found: &mut Vec<ListedPaper>, seen: &mut HashSet<String>| -> usize {
         let mut added = 0;
         for paper in parse_papers(body, issue) {
             if seen.insert(paper.paper_id.clone()) {
@@ -463,15 +463,16 @@ fn span_covered(issues: &[IssueRef], from_year: Option<i32>, to_year: Option<i32
     if from_year.is_none() && to_year.is_none() {
         return false;
     }
-    let Some((min, max)) = issues.iter().fold(None, |span, issue| {
-        Some(match span {
-            Some((min, max)) => (min.min(issue.year), max.max(issue.year)),
-            None => (issue.year, issue.year),
-        })
-    }) else {
+    let mut min_year = i32::MAX;
+    let mut max_year = i32::MIN;
+    for issue in issues {
+        min_year = min_year.min(issue.year);
+        max_year = max_year.max(issue.year);
+    }
+    if min_year == i32::MAX {
         return false;
-    };
-    from_year.is_none_or(|year| min <= year) && to_year.is_none_or(|year| max >= year)
+    }
+    from_year.is_none_or(|year| min_year <= year) && to_year.is_none_or(|year| max_year >= year)
 }
 
 fn merge_issues(into: &mut Vec<IssueRef>, extra: Vec<IssueRef>) {
