@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use regex::Regex;
 use scraper::ElementRef;
@@ -29,7 +29,12 @@ pub struct Catalog {
     pub papers: Vec<ListedPaper>,
 }
 
-pub async fn collect(navi_url: &str, from_year: Option<i32>, to_year: Option<i32>) -> Result<Catalog> {
+pub async fn collect(
+    navi_url: &str,
+    from_year: Option<i32>,
+    to_year: Option<i32>,
+    known_issue: &HashMap<i32, String>,
+) -> Result<Catalog> {
     session::check_login().await?;
     let first = navi_text(navi_url, navi_url, None).await?;
     if page_missing(&first.body) {
@@ -108,7 +113,15 @@ pub async fn collect(navi_url: &str, from_year: Option<i32>, to_year: Option<i32
         return Err(Error::msg(format!("{name} 没有解析到年期列表 (No. 出现 {marks} 次)")));
     }
     issues.retain(|issue| {
-        from_year.is_none_or(|year| issue.year >= year) && to_year.is_none_or(|year| issue.year <= year)
+        let in_span = from_year.is_none_or(|year| issue.year >= year)
+            && to_year.is_none_or(|year| issue.year <= year);
+        if !in_span {
+            return false;
+        }
+        match known_issue.get(&issue.year) {
+            Some(floor) => !issue_older(&issue.issue, floor),
+            None => true,
+        }
     });
     if issues.is_empty() {
         let span = match (from_year, to_year) {
@@ -116,7 +129,7 @@ pub async fn collect(navi_url: &str, from_year: Option<i32>, to_year: Option<i32
             (Some(from), Some(to)) => format!("{from}-{to}"),
             _ => String::new(),
         };
-        if span.is_empty() {
+        if span.is_empty() || !known_issue.is_empty() {
             logbuf::line(format!("{name} 没有比已入库更新的年期"));
         } else {
             logbuf::line(format!("{name} 在 {span} 没有年期"));
@@ -494,6 +507,13 @@ fn pad_issue(text: &str) -> String {
         }
     }
     text.to_ascii_uppercase()
+}
+
+fn issue_older(issue: &str, floor: &str) -> bool {
+    match (issue.parse::<i32>(), floor.parse::<i32>()) {
+        (Ok(left), Ok(right)) => left < right,
+        _ => issue < floor,
+    }
 }
 
 fn default_year_issue(year: i32, issue: &str) -> String {

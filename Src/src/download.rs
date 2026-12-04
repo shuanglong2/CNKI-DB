@@ -2,11 +2,13 @@ use serde::Serialize;
 
 use crate::error::{Error, Result};
 use crate::http::{self, looks_like_login, looks_like_verify};
+use crate::logbuf;
 use crate::meta;
 use crate::mineru;
 use crate::paper::{self, PaperInfo};
 use crate::paths;
 use crate::session;
+use crate::throttle;
 
 const PDF_LIMIT: usize = 150 << 20;
 
@@ -183,12 +185,68 @@ fn result_from(info: &PaperInfo) -> DownloadResult {
 }
 
 pub async fn fetch_pdf(pdf_url: &str, referer: &str, task: &paths::TaskDir) -> Result<Vec<u8>> {
-    let resp = http::get_limited(pdf_url, referer, PDF_LIMIT).await?;
-    if resp.status == 200 && is_pdf(&resp.body) {
-        return Ok(resp.body);
+    throttle::wait_pdf().await;
+    let mut url = pdf_url.to_string();
+    let mut referer = referer.to_string();
+    let mut refreshed = false;
+    for _hop in 0..4 {
+        let resp = http::get_limited(&url, &referer, PDF_LIMIT).await?;
+        if resp.status == 200 && is_pdf(&resp.body) {
+            return Ok(resp.body);
+        }
+        let sample = &resp.body[..resp.body.len().min(12000)];
+        let text = String::from_utf8_lossy(sample);
+        if !refreshed && too_fast(&text) {
+            logbuf::line("下载过于频繁, 正在重新登录后再试");
+            session::refresh().await?;
+            refreshed = true;
+            continue;
+        }
+        if let Some(next) = next_pdf_url(&text, &url) {
+            referer = std::mem::take(&mut url);
+            url = next;
+            continue;
+        }
+        task.write("download.bin", &resp.body)?;
+        return Err(explain(resp.status, &resp.body));
     }
-    task.write("download.bin", &resp.body)?;
-    Err(explain(resp.status, &resp.body))
+    Err(Error::msg("下载跳转次数过多"))
+}
+
+fn too_fast(text: &str) -> bool {
+    text.contains("操作太过频繁") || text.contains("请退出后重新登录") || text.contains("非正常下载")
+}
+
+fn next_pdf_url(html: &str, current: &str) -> Option<String> {
+    let decoded = html.replace("\\/", "/").replace("&amp;", "&");
+    let mut start = 0;
+    while let Some(pos) = decoded[start..].find("http") {
+        let from = start + pos;
+        let rest = &decoded[from..];
+        let end = rest
+            .find(|ch: char| {
+                ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | ')' | '\\' | ';')
+            })
+            .unwrap_or(rest.len());
+        let url = rest[..end]
+            .trim_end_matches(|ch: char| matches!(ch, ',' | '.'))
+            .to_string();
+        if url != current && download_target(&url) {
+            return Some(url);
+        }
+        start = from + 4;
+        if start >= decoded.len() {
+            break;
+        }
+    }
+    None
+}
+
+fn download_target(url: &str) -> bool {
+    url.contains("docdown.cnki.net")
+        || url.contains("/distribute/route")
+        || url.contains("/bar/download/")
+        || url.to_ascii_lowercase().contains(".pdf")
 }
 
 fn is_pdf(body: &[u8]) -> bool {
@@ -211,7 +269,42 @@ fn explain(status: u16, body: &[u8]) -> Error {
     if text.contains("10012") {
         return Error::msg("知网下载网关返回 10012, 会话没有跟随跳转");
     }
-    Error::msg(format!("下载结果不是 PDF (HTTP {status}, {} 字节)", body.len()))
+    if too_fast(&text) {
+        return Error::msg("下载过于频繁, 重新登录后仍然被拒绝");
+    }
+    if text.contains("已被系统禁止") || text.contains("禁止继续下载") {
+        return Error::msg("因非正常下载, 今天的 IP 已被知网暂停");
+    }
+    if text.contains("来源应用不正确") {
+        return Error::msg("下载来源未被知网接受");
+    }
+    let hint = page_hint(&text);
+    if hint.is_empty() {
+        Error::msg(format!("下载结果不是 PDF (HTTP {status}, {} 字节)", body.len()))
+    } else {
+        Error::msg(format!(
+            "下载结果不是 PDF (HTTP {status}, {} 字节, {hint})",
+            body.len()
+        ))
+    }
+}
+
+fn page_hint(text: &str) -> String {
+    let title = text
+        .find("<title>")
+        .and_then(|start| {
+            let rest = &text[start + 7..];
+            rest.find("</title>").map(|end| rest[..end].trim())
+        })
+        .unwrap_or("");
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.is_empty() || title == "中国知网" {
+        String::new()
+    } else if title.chars().count() > 40 {
+        title.chars().take(40).collect()
+    } else {
+        title
+    }
 }
 
 async fn finish(

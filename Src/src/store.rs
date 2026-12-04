@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -241,7 +242,7 @@ pub fn queue(db: &Db, kind: QueueKind) -> Result<(i64, Vec<QueueItem>)> {
     })
 }
 
-pub fn max_year(db: &Db, navi_url: &str) -> Result<Option<i32>> {
+pub fn latest_issues(db: &Db, navi_url: &str, from_year: i32, to_year: i32) -> Result<HashMap<i32, String>> {
     with(db, |conn| {
         let pykm: Option<String> = conn
             .query_row(
@@ -250,15 +251,27 @@ pub fn max_year(db: &Db, navi_url: &str) -> Result<Option<i32>> {
                 |row| row.get(0),
             )
             .optional()?;
+        let mut found = HashMap::new();
         let Some(pykm) = pykm.filter(|item| !item.is_empty()) else {
-            return Ok(None);
+            return Ok(found);
         };
         let table = table_name(&pykm)?;
         if !table_exists(conn, &table)? {
-            return Ok(None);
+            return Ok(found);
         }
-        let year: Option<i32> = conn.query_row(&format!("SELECT max(year) FROM {table}"), [], |row| row.get(0))?;
-        Ok(year.filter(|item| *item > 0))
+        let mut stmt = conn.prepare(&format!(
+            "SELECT year, max(issue) FROM {table} WHERE year BETWEEN ?1 AND ?2 AND issue != '' GROUP BY year"
+        ))?;
+        let rows = stmt.query_map(params![from_year, to_year], |row| {
+            Ok((row.get::<_, i32>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (year, issue) = row?;
+            if year > 0 && !issue.is_empty() {
+                found.insert(year, issue);
+            }
+        }
+        Ok(found)
     })
 }
 

@@ -93,12 +93,6 @@ pub async fn run(db: Db) -> Result<()> {
                             form.navi_url = row.navi_url.clone();
                         }
                     }
-                    KeyCode::Char('i') => {
-                        if let Some(row) = journals.get(selected) {
-                            worker::request_scan(row.navi_url.clone(), None);
-                            logbuf::line("已安排增量扫描");
-                        }
-                    }
                     KeyCode::Char('r') => {
                         store::clear_errors(&db)?;
                         logbuf::line("失败任务已重新排队");
@@ -139,7 +133,7 @@ fn submit(db: &Db, form: &mut Form) {
             }
             match store::add_journal(db, &url) {
                 Ok(()) => {
-                    logbuf::line("已添加期刊, 按 f 指定年份全量扫描, 或 i 增量扫描");
+                    logbuf::line("已添加期刊, 按 f 指定年份扫描");
                     form.active = false;
                     form.text.clear();
                 }
@@ -151,13 +145,13 @@ fn submit(db: &Db, form: &mut Form) {
                 logbuf::line("年份写成 2024 或 2018-2024");
                 return;
             };
-            worker::request_scan(form.navi_url.clone(), Some((from_year, to_year)));
+            worker::request_scan(form.navi_url.clone(), (from_year, to_year));
             let span = if from_year == to_year {
                 format!("{from_year}")
             } else {
                 format!("{from_year}-{to_year}")
             };
-            logbuf::line(format!("已安排全量扫描 {span}"));
+            logbuf::line(format!("已安排扫描 {span}"));
             form.active = false;
             form.text.clear();
         }
@@ -292,7 +286,7 @@ fn draw(
         chunks[3],
     );
     frame.render_widget(
-        Paragraph::new("a 添加  f 指定年份全量  i 增量扫描  s 暂停或继续  r 重试失败  d 删除  q 退出")
+        Paragraph::new("a 添加  f 指定年份扫描  s 暂停或继续  r 重试失败  d 删除  q 退出")
             .wrap(Wrap { trim: false }),
         chunks[4],
     );
@@ -301,7 +295,7 @@ fn draw(
         frame.render_widget(Clear, popup);
         let (title, placeholder) = match form.kind {
             FormKind::Journal => ("期刊导航链接", "粘贴 https://navi.cnki.net/knavi/detail?p=..."),
-            FormKind::Years => ("全量扫描年份", "2024 或 2018-2024"),
+            FormKind::Years => ("扫描年份", "2024 或 2018-2024"),
         };
         let body = if form.text.is_empty() {
             placeholder.to_string()

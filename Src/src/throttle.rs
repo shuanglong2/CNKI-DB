@@ -10,6 +10,7 @@ struct Throttle {
 }
 
 static THROTTLE: Mutex<Throttle> = Mutex::new(Throttle { last: None });
+static PDF_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
 fn jitter_ms(span: u64) -> u64 {
     let nanos = SystemTime::now()
@@ -28,6 +29,22 @@ pub async fn wait_turn() {
             earliest.checked_duration_since(Instant::now())
         });
         gate.last = Some(Instant::now() + wait.unwrap_or_default());
+        wait
+    };
+    if let Some(delay) = delay {
+        tokio::time::sleep(delay).await;
+    }
+}
+
+pub async fn wait_pdf() {
+    let delay = {
+        let mut gate = PDF_AT.lock().unwrap_or_else(|err| err.into_inner());
+        let gap = Duration::from_millis(11000 + jitter_ms(3000));
+        let wait = gate.and_then(|last| {
+            let earliest = last + gap;
+            earliest.checked_duration_since(Instant::now())
+        });
+        *gate = Some(Instant::now() + wait.unwrap_or_default());
         wait
     };
     if let Some(delay) = delay {

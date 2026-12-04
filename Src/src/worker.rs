@@ -22,7 +22,7 @@ pub enum Stage {
 
 pub struct ScanRequest {
     pub navi_url: String,
-    pub years: Option<(i32, i32)>,
+    pub years: (i32, i32),
 }
 
 static SCAN_TX: std::sync::OnceLock<mpsc::UnboundedSender<ScanRequest>> = std::sync::OnceLock::new();
@@ -31,7 +31,7 @@ pub fn bind_scan(tx: mpsc::UnboundedSender<ScanRequest>) {
     let _ = SCAN_TX.set(tx);
 }
 
-pub fn request_scan(navi_url: String, years: Option<(i32, i32)>) {
+pub fn request_scan(navi_url: String, years: (i32, i32)) {
     let Some(tx) = SCAN_TX.get() else {
         logbuf::line("扫描通道还没有就绪");
         return;
@@ -79,19 +79,28 @@ pub async fn run_stage(db: Db, stage: Stage) {
 }
 
 async fn scan_one(db: &Db, req: &ScanRequest) -> Result<()> {
-    let (from_year, to_year) = if let Some((from_year, to_year)) = req.years {
-        let span = if from_year == to_year {
-            format!("{from_year}")
-        } else {
-            format!("{from_year}-{to_year}")
-        };
-        logbuf::line(format!("开始全量扫描 {span}"));
-        (Some(from_year), Some(to_year))
+    let (from_year, to_year) = req.years;
+    let span = if from_year == to_year {
+        format!("{from_year}")
     } else {
-        logbuf::line("开始增量扫描");
-        (store::max_year(db, &req.navi_url)?, None)
+        format!("{from_year}-{to_year}")
     };
-    let catalog = crate::catalog::collect(&req.navi_url, from_year, to_year).await?;
+    let known = store::latest_issues(db, &req.navi_url, from_year, to_year)?;
+    let span_years = (to_year - from_year + 1) as usize;
+    let mode = if known.is_empty() {
+        "全量"
+    } else if known.len() >= span_years {
+        "增量"
+    } else {
+        ""
+    };
+    if mode.is_empty() {
+        logbuf::line(format!("开始扫描 {span}, 没扫过的年份全量, 扫过的年份增量"));
+    } else {
+        logbuf::line(format!("开始{mode}扫描 {span}"));
+    }
+    let catalog =
+        crate::catalog::collect(&req.navi_url, Some(from_year), Some(to_year), &known).await?;
     store::bind_journal(db, &req.navi_url, &catalog.pykm, &catalog.name)?;
     let added = store::upsert_papers(db, &catalog.pykm, &catalog.papers)?;
     logbuf::line(format!(
@@ -399,8 +408,11 @@ fn settle(db: &Db, job: &PaperJob, stage: Stage, err: Error) -> Result<()> {
             logbuf::line(err.to_string());
         }
         (Stage::Pdf, Error::NotSubscribed) => finish_nopdf(db, job, "当前机构未订购 PDF")?,
-        (Stage::Pdf, Error::Msg(text)) if text.contains("没有 PDF") || text.contains("不是 PDF") => {
-            finish_nopdf(db, job, text)?
+        (Stage::Pdf, Error::Msg(text)) if text.contains("没有 PDF") => finish_nopdf(db, job, text)?,
+        (Stage::Pdf, Error::Msg(text)) if text.contains("已被知网暂停") => {
+            store::set_paused(db, true)?;
+            store::fail(db, &job.pykm, &job.paper_id, text)?;
+            logbuf::line(text.clone());
         }
         _ => {
             store::fail(db, &job.pykm, &job.paper_id, &err.to_string())?;
