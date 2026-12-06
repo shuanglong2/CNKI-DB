@@ -7,9 +7,11 @@ use crate::error::{Error, Result};
 use crate::http;
 use crate::jar::RawJar;
 
-pub const LANES: usize = 8;
+pub const META: usize = 8;
+pub const PDF: usize = 16;
 
 pub struct LaneView {
+    pub pool: &'static str,
     pub index: usize,
     pub finger: String,
     pub school: String,
@@ -24,6 +26,7 @@ struct HttpId {
     name: &'static str,
     user_agent: &'static str,
     sec_ch_ua: &'static str,
+    accept_language: &'static str,
 }
 
 struct Pace {
@@ -38,6 +41,8 @@ struct View {
 }
 
 struct Lane {
+    role: &'static str,
+    slot: usize,
     jar: Mutex<RawJar>,
     institution: Mutex<String>,
     http: Mutex<HttpId>,
@@ -66,18 +71,26 @@ fn batch_slot() -> &'static Mutex<String> {
 }
 
 pub fn init() -> Result<()> {
-    let mut list = Vec::with_capacity(LANES);
-    for index in 0..LANES {
-        let opened = http::open_finger(index)?;
+    let opened = http::deal(META + PDF)?;
+    let mut list = Vec::with_capacity(META + PDF);
+    for (index, finger) in opened.into_iter().enumerate() {
+        let (role, slot_no) = if index < META {
+            ("题录", index + 1)
+        } else {
+            ("下载", index - META + 1)
+        };
         list.push(Lane {
+            role,
+            slot: slot_no,
             jar: Mutex::new(RawJar::new()),
             institution: Mutex::new(String::new()),
             http: Mutex::new(HttpId {
-                index: opened.index,
-                client: opened.client,
-                name: opened.name,
-                user_agent: opened.user_agent,
-                sec_ch_ua: opened.sec_ch_ua,
+                index: finger.index,
+                client: finger.client,
+                name: finger.name,
+                user_agent: finger.user_agent,
+                sec_ch_ua: finger.sec_ch_ua,
+                accept_language: finger.accept_language,
             }),
             uid: Mutex::new(uuid::Uuid::new_v4().to_string()),
             pace: Mutex::new(Pace {
@@ -100,6 +113,12 @@ pub async fn scope<T>(id: usize, fut: impl std::future::Future<Output = T>) -> T
 
 pub fn current() -> Option<usize> {
     LANE.try_with(|id| *id).ok()
+}
+
+pub fn tag(id: usize) -> String {
+    let item = lane(id);
+    let name = lock(&item.http).name;
+    format!("{}{} {name}", item.role, item.slot)
 }
 
 fn lane(id: usize) -> &'static Lane {
@@ -152,17 +171,19 @@ pub fn http_of(id: usize) -> http::FingerClient {
     let http = lock(&lane(id).http);
     http::FingerClient {
         index: http.index,
+        lang: 0,
         client: std::sync::Arc::clone(&http.client),
         name: http.name,
         user_agent: http.user_agent,
         sec_ch_ua: http.sec_ch_ua,
+        accept_language: http.accept_language,
     }
 }
 
 pub fn rotate(id: usize) -> Result<String> {
     let opened = {
         let http = lock(&lane(id).http);
-        http::open_finger(http.index + 1)?
+        http::open_random(Some(http.index))?
     };
     let name = opened.name.to_string();
     *lock(&lane(id).http) = HttpId {
@@ -171,17 +192,18 @@ pub fn rotate(id: usize) -> Result<String> {
         name: opened.name,
         user_agent: opened.user_agent,
         sec_ch_ua: opened.sec_ch_ua,
+        accept_language: opened.accept_language,
     };
     *lock(&lane(id).uid) = uuid::Uuid::new_v4().to_string();
     Ok(name)
 }
 
-pub fn working(paper: &str, title: &str) {
+pub fn working(phase: &str, paper: &str, title: &str) {
     let Some(id) = current() else {
         return;
     };
     let mut view = lock(&lane(id).view);
-    view.phase = "下载".to_string();
+    view.phase = phase.to_string();
     view.paper = paper.to_string();
     view.title = title.to_string();
 }
@@ -209,12 +231,12 @@ pub fn snapshot() -> Vec<LaneView> {
         return Vec::new();
     };
     list.iter()
-        .enumerate()
-        .map(|(index, item)| {
+        .map(|item| {
             let http = lock(&item.http);
             let view = lock(&item.view);
             LaneView {
-                index: index + 1,
+                pool: item.role,
+                index: item.slot,
                 finger: http.name.to_string(),
                 school: lock(&item.institution).clone(),
                 phase: view.phase.clone(),

@@ -52,6 +52,11 @@ pub async fn scan_loop(db: Db, mut rx: mpsc::UnboundedReceiver<ScanRequest>) {
 pub async fn run_stage(db: Db, stage: Stage) {
     let mut slot = PgSlot { client: None, hold: false };
     let mut token_logged = false;
+    if matches!(stage, Stage::Meta) {
+        if let Some(id) = crate::lane::current() {
+            tokio::time::sleep(Duration::from_millis(id as u64 * 200)).await;
+        }
+    }
     loop {
         if store::is_paused(&db).unwrap_or(true) {
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -59,7 +64,7 @@ pub async fn run_stage(db: Db, stage: Stage) {
         }
         let acted = match stage {
             Stage::Meta => step_meta(&db, &mut slot).await,
-            Stage::Pdf => step_pdf(&db, &mut slot).await,
+            Stage::Pdf => Ok(false),
             Stage::Mineru => step_mineru(&db, &mut slot, &mut token_logged).await,
         };
         match acted {
@@ -111,24 +116,132 @@ async fn scan_one(db: &Db, req: &ScanRequest) -> Result<()> {
     Ok(())
 }
 
-async fn step_meta(db: &Db, slot: &mut PgSlot) -> Result<bool> {
-    let Some(job) = store::claim(db, &[""])? else {
-        return Ok(false);
-    };
-    if let Err(err) = meta_one(db, slot, &job).await {
-        note_pg(slot, db, &job, Stage::Meta, err)?;
+pub fn spawn_pdf(db: Db) {
+    let (idle_tx, idle_rx) = mpsc::unbounded_channel();
+    let mut txs = Vec::new();
+    for offset in 0..crate::lane::PDF {
+        let id = crate::lane::META + offset;
+        let (tx, rx) = mpsc::unbounded_channel();
+        txs.push(tx);
+        let worker_db = db.clone();
+        let idle_tx = idle_tx.clone();
+        tokio::spawn(async move {
+            crate::lane::scope(id, pdf_lane(worker_db, rx, idle_tx)).await;
+        });
     }
-    Ok(true)
+    drop(idle_tx);
+    tokio::spawn(async move {
+        dispatch_pdf(db, txs, idle_rx).await;
+    });
 }
 
-async fn step_pdf(db: &Db, slot: &mut PgSlot) -> Result<bool> {
-    let Some(job) = store::claim(db, &[SYNC_META])? else {
+async fn pdf_lane(
+    db: Db,
+    mut rx: mpsc::UnboundedReceiver<PaperJob>,
+    idle_tx: mpsc::UnboundedSender<usize>,
+) {
+    let mut slot = PgSlot { client: None, hold: false };
+    if let Some(id) = crate::lane::current() {
+        let slot_no = id.saturating_sub(crate::lane::META) as u64;
+        tokio::time::sleep(Duration::from_millis(slot_no * 120)).await;
+    }
+    loop {
+        crate::lane::idle();
+        let Some(id) = crate::lane::current() else {
+            return;
+        };
+        if idle_tx.send(id).is_err() {
+            return;
+        }
+        let Some(job) = rx.recv().await else {
+            return;
+        };
+        if store::is_paused(&db).unwrap_or(true) {
+            let _ = store::release(&db, &job.pykm, &job.paper_id);
+            continue;
+        }
+        crate::lane::working("下载", &job.paper_id, &job.title);
+        if let Err(err) = pdf_one(&db, &mut slot, &job).await {
+            if note_pg(&mut slot, &db, &job, Stage::Pdf, err).is_err() {
+                slot.client = None;
+            }
+        }
+        if slot.hold {
+            slot.hold = false;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    }
+}
+
+async fn dispatch_pdf(
+    db: Db,
+    txs: Vec<mpsc::UnboundedSender<PaperJob>>,
+    mut idle_rx: mpsc::UnboundedReceiver<usize>,
+) {
+    let mut idle = Vec::new();
+    loop {
+        while let Ok(id) = idle_rx.try_recv() {
+            push_idle(&mut idle, id);
+        }
+        if idle.is_empty() {
+            match idle_rx.recv().await {
+                Some(id) => push_idle(&mut idle, id),
+                None => return,
+            }
+            continue;
+        }
+        if store::is_paused(&db).unwrap_or(true) {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            continue;
+        }
+        match store::claim(&db, &[SYNC_META]) {
+            Ok(Some(job)) => {
+                let pick = pick_index(idle.len());
+                let id = idle.swap_remove(pick);
+                let slot = id.saturating_sub(crate::lane::META);
+                if slot >= txs.len() {
+                    idle.push(id);
+                    let _ = store::release(&db, &job.pykm, &job.paper_id);
+                    continue;
+                }
+                if let Err(err) = txs[slot].send(job) {
+                    let _ = store::release(&db, &err.0.pykm, &err.0.paper_id);
+                }
+            }
+            Ok(None) => tokio::time::sleep(Duration::from_millis(400)).await,
+            Err(err) => {
+                logbuf::line(format!("下载调度失败: {err}"));
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        }
+    }
+}
+
+fn push_idle(idle: &mut Vec<usize>, id: usize) {
+    if id >= crate::lane::META && !idle.contains(&id) {
+        idle.push(id);
+    }
+}
+
+fn pick_index(len: usize) -> usize {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TICK: AtomicU64 = AtomicU64::new(1);
+    let n = TICK.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.subsec_nanos() as u64)
+        .unwrap_or(0);
+    ((nanos ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15)) as usize) % len.max(1)
+}
+
+async fn step_meta(db: &Db, slot: &mut PgSlot) -> Result<bool> {
+    let Some(job) = store::claim(db, &[""])? else {
         crate::lane::idle();
         return Ok(false);
     };
-    crate::lane::working(&job.paper_id, &job.title);
-    if let Err(err) = pdf_one(db, slot, &job).await {
-        note_pg(slot, db, &job, Stage::Pdf, err)?;
+    crate::lane::working("题录", &job.paper_id, &job.title);
+    if let Err(err) = meta_one(db, slot, &job).await {
+        note_pg(slot, db, &job, Stage::Meta, err)?;
     }
     crate::lane::idle();
     Ok(true)

@@ -3,14 +3,14 @@ use std::time::Duration;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
+use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 
 use crate::error::Result;
 use crate::lane::{self, LaneView};
 use crate::logbuf;
-use crate::store::{self, Db, FailItem, JournalRow, Totals};
+use crate::store::{self, Db, FailItem, JournalRow, Totals, YearStat};
 use crate::worker;
 
 enum FormKind {
@@ -125,7 +125,7 @@ pub async fn run(db: Db) -> Result<()> {
                                 row.name.clone()
                             };
                             store::delete_journal(&db, &row.navi_url)?;
-                            logbuf::line(format!("已删除 {label}"));
+                            logbuf::line(format!("已移出列表 {label}, 目录仍保留, 再添加会按已有年份增量"));
                         }
                     }
                     KeyCode::Up | KeyCode::Char('k') => selected = selected.saturating_sub(1),
@@ -152,8 +152,17 @@ fn submit(db: &Db, form: &mut Form) {
                 return;
             }
             match store::add_journal(db, &url) {
-                Ok(()) => {
-                    logbuf::line("已添加期刊, 按 f 指定年份扫描");
+                Ok(added) => {
+                    if added.restored {
+                        let label = if added.name.is_empty() {
+                            "这个期刊".to_string()
+                        } else {
+                            added.name
+                        };
+                        logbuf::line(format!("已恢复 {label}, 已有目录会按增量继续"));
+                    } else {
+                        logbuf::line("已添加期刊, 按 f 指定年份扫描");
+                    }
                     form.active = false;
                     form.text.clear();
                 }
@@ -248,31 +257,37 @@ fn draw(
         .constraints([
             Constraint::Length(1),
             Constraint::Min(14),
-            Constraint::Length(8),
+            Constraint::Length(5),
             Constraint::Length(1),
         ])
         .split(area);
     frame.render_widget(header(paused, totals), rows[0]);
     let body = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
+        .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
         .split(rows[1]);
     draw_journals(frame, body[0], journals, selected);
     let right = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(12), Constraint::Min(3)])
+        .constraints([Constraint::Length(10), Constraint::Min(6), Constraint::Length(6)])
         .split(body[1]);
-    draw_lanes(frame, right[0], lanes, batch);
-    draw_failures(frame, right[1], failures, totals.failed);
+    draw_pool(frame, right[0], "题录", lane::META, lanes, "");
+    let download_title = if batch.is_empty() {
+        format!("下载 {}", lane::PDF)
+    } else {
+        batch.clone()
+    };
+    draw_pool(frame, right[1], "下载", lane::PDF, lanes, &download_title);
+    draw_failures(frame, right[2], failures, totals.failed);
     let log_text = if logs.is_empty() {
         "日志会显示在这里".to_string()
     } else {
-        logs.iter().rev().take(6).collect::<Vec<_>>().into_iter().rev().cloned().collect::<Vec<_>>().join("\n")
+        logs.iter().rev().take(3).collect::<Vec<_>>().into_iter().rev().cloned().collect::<Vec<_>>().join("\n")
     };
     frame.render_widget(
         Paragraph::new(log_text)
             .wrap(Wrap { trim: false })
-            .block(Block::bordered().title("日志")),
+            .block(Block::bordered().title("日志 info.log")),
         rows[2],
     );
     frame.render_widget(keys(), rows[3]);
@@ -305,10 +320,14 @@ fn draw_journals(frame: &mut Frame, area: Rect, journals: &[JournalRow], selecte
     if !journals.is_empty() {
         state.select(Some(selected));
     }
+    let width = area.width.saturating_sub(2) as usize;
     let items: Vec<ListItem> = if journals.is_empty() {
-        vec![ListItem::new(Span::styled("还没有期刊, 按 a 粘贴导航链接", Style::default().fg(Color::DarkGray)))]
+        vec![ListItem::new(Span::styled(
+            "还没有期刊, 按 a 粘贴导航链接",
+            Style::default().fg(Color::DarkGray),
+        ))]
     } else {
-        journals.iter().map(journal_line).collect()
+        journals.iter().map(|row| journal_card(row, width)).collect()
     };
     let list = List::new(items)
         .block(Block::bordered().title("期刊"))
@@ -316,56 +335,151 @@ fn draw_journals(frame: &mut Frame, area: Rect, journals: &[JournalRow], selecte
     frame.render_stateful_widget(list, area, &mut state);
 }
 
-fn journal_line(row: &JournalRow) -> ListItem<'static> {
+fn journal_card(row: &JournalRow, width: usize) -> ListItem<'static> {
     let title = if row.name.is_empty() {
-        clip(&row.navi_url, 18)
+        clip(&row.navi_url, 16)
     } else {
-        clip(&row.name, 18)
+        clip(&row.name, 16)
     };
-    let code = if row.pykm.is_empty() { "待扫描".to_string() } else { row.pykm.clone() };
-    let failed = if row.failed > 0 {
-        Span::styled(format!("  失败 {}", row.failed), Style::default().fg(Color::Red))
+    let code = if row.pykm.is_empty() {
+        "待扫描".to_string()
     } else {
-        Span::raw("")
+        row.pykm.clone()
     };
-    ListItem::new(Line::from(vec![
-        Span::styled(format!("{title:<18} "), Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(format!("{code:<6} "), Style::default().fg(Color::Cyan)),
-        Span::raw(format!("{}  {}/{}  ", bar(row.stored, row.total), row.stored, row.total)),
-        failed,
-    ]))
+    let synced = row.years.iter().filter(|year| year_done(year)).count();
+    let known = row.years.len();
+    let mut head = vec![
+        Span::styled(title, Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(format!("  {code}"), Style::default().fg(Color::Cyan)),
+    ];
+    if known == 0 {
+        head.push(Span::styled("  还没有目录", Style::default().fg(Color::DarkGray)));
+    } else {
+        head.push(Span::styled(
+            format!("  已同步 {synced}/{known} 年"),
+            Style::default().fg(if synced == known { Color::Green } else { Color::Yellow }),
+        ));
+        head.push(Span::raw(format!("  {}/{}", row.stored, row.total)));
+    }
+    if row.failed > 0 {
+        head.push(Span::styled(format!("  失败 {}", row.failed), Style::default().fg(Color::Red)));
+    }
+    let mut lines = vec![Line::from(head)];
+    if row.years.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "按 f 扫描年份",
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        lines.extend(year_lines(&row.years, width));
+    }
+    lines.push(Line::from(""));
+    ListItem::new(Text::from(lines))
 }
 
-fn draw_lanes(frame: &mut Frame, area: Rect, lanes: &[LaneView], batch: &str) {
+fn year_lines(years: &[YearStat], width: usize) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    if lanes.is_empty() {
-        lines.push(Line::from(Span::styled("下载通道还没有启动", Style::default().fg(Color::DarkGray))));
+    let mut current: Vec<Span<'static>> = Vec::new();
+    let mut used = 0usize;
+    let limit = width.max(12);
+    for year in years {
+        let (text, color) = year_chip(year);
+        let chip_width = display_width(&text) + 2;
+        if used > 0 && used + chip_width > limit {
+            lines.push(Line::from(std::mem::take(&mut current)));
+            used = 0;
+        }
+        current.push(Span::styled(format!("{text}  "), Style::default().fg(color)));
+        used += chip_width;
     }
-    for lane in lanes {
-        let (mark, color) = if lane.phase == "空闲" {
-            ("·", Color::DarkGray)
-        } else {
-            ("●", Color::Green)
-        };
-        let school = if lane.school.is_empty() { "未登录".to_string() } else { clip(&lane.school, 8) };
-        let work = if lane.paper.is_empty() {
-            lane.phase.clone()
-        } else {
-            format!("{}  {}  {}", lane.phase, lane.paper, clip(&lane.title, 18))
-        };
-        lines.push(Line::from(vec![
-            Span::styled(format!("{mark} {:>2}  ", lane.index), Style::default().fg(color)),
-            Span::styled(format!("{:<10} ", lane.finger), Style::default().fg(Color::Cyan)),
-            Span::styled(format!("{school:<8} "), Style::default().fg(Color::Yellow)),
-            Span::raw(work),
-        ]));
+    if !current.is_empty() {
+        lines.push(Line::from(current));
     }
-    let mineru = if batch.is_empty() { "MinerU 空闲".to_string() } else { batch.to_string() };
-    lines.push(Line::from(Span::styled(mineru, Style::default().fg(Color::Magenta))));
+    lines
+}
+
+fn year_done(year: &YearStat) -> bool {
+    year.papers > 0 && year.stored + year.nopdf == year.papers && year.stored > 0
+}
+
+fn year_chip(year: &YearStat) -> (String, Color) {
+    if year.papers > 0 && year.stored == year.papers {
+        (format!("{} 已同步", year.year), Color::Green)
+    } else if year.papers > 0 && year.stored + year.nopdf == year.papers && year.stored > 0 {
+        (format!("{} 已同步", year.year), Color::Green)
+    } else if year.papers > 0 && year.nopdf == year.papers {
+        (format!("{} 无PDF", year.year), Color::DarkGray)
+    } else if year.catalog == year.papers {
+        (format!("{} 未同步 {}", year.year, year.papers), Color::DarkGray)
+    } else {
+        (format!("{} {}/{}", year.year, year.stored, year.papers), Color::Yellow)
+    }
+}
+
+fn draw_pool(frame: &mut Frame, area: Rect, pool: &str, count: usize, lanes: &[LaneView], title: &str) {
+    let mine: Vec<&LaneView> = lanes.iter().filter(|lane| lane.pool == pool).collect();
+    let heading = if title.is_empty() {
+        format!("{pool} {count}")
+    } else {
+        title.to_string()
+    };
+    if mine.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Span::styled("通道还没有启动", Style::default().fg(Color::DarkGray)))
+                .block(Block::bordered().title(heading)),
+            area,
+        );
+        return;
+    }
+    if pool == "下载" && area.width >= 40 {
+        let mid = mine.len().div_ceil(2);
+        let inner = Rect {
+            x: area.x + 1,
+            y: area.y + 1,
+            width: area.width.saturating_sub(2),
+            height: area.height.saturating_sub(2),
+        };
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(inner);
+        frame.render_widget(Block::bordered().title(heading), area);
+        frame.render_widget(Paragraph::new(pool_lines(&mine[..mid])), cols[0]);
+        frame.render_widget(Paragraph::new(pool_lines(&mine[mid..])), cols[1]);
+        return;
+    }
     frame.render_widget(
-        Paragraph::new(lines).block(Block::bordered().title(format!("{} 路下载", lane::LANES))),
+        Paragraph::new(pool_lines(&mine)).block(Block::bordered().title(heading)),
         area,
     );
+}
+
+fn pool_lines(lanes: &[&LaneView]) -> Vec<Line<'static>> {
+    lanes.iter().copied().map(lane_line).collect()
+}
+
+fn lane_line(lane: &LaneView) -> Line<'static> {
+    let (mark, color) = if lane.phase == "空闲" {
+        ("·", Color::DarkGray)
+    } else {
+        ("●", Color::Green)
+    };
+    let school = if lane.school.is_empty() {
+        String::new()
+    } else {
+        format!("{} ", clip(&lane.school, 6))
+    };
+    let work = if lane.paper.is_empty() {
+        lane.phase.clone()
+    } else {
+        format!("{} {}", lane.paper, clip(&lane.title, 8))
+    };
+    Line::from(vec![
+        Span::styled(format!("{mark}{:>2} ", lane.index), Style::default().fg(color)),
+        Span::styled(format!("{:<9} ", clip(&lane.finger, 9)), Style::default().fg(Color::Cyan)),
+        Span::styled(school, Style::default().fg(Color::Yellow)),
+        Span::raw(work),
+    ])
 }
 
 fn draw_failures(frame: &mut Frame, area: Rect, failures: &[FailItem], total: i64) {
@@ -413,7 +527,7 @@ fn draw_form(frame: &mut Frame, area: Rect, form: &Form) {
     frame.render_widget(Clear, popup);
     let (title, hint) = match form.kind {
         FormKind::Journal => ("添加期刊", "粘贴 https://navi.cnki.net/knavi/detail?p=...   Enter 确认, Esc 取消"),
-        FormKind::Years => ("扫描年份", "2024 或 2018-2024. 没扫过是全量, 扫过只补新论文   Enter 确认, Esc 取消"),
+        FormKind::Years => ("扫描年份", "2024 或 2018-2024. 已有目录的年份只补新论文   Enter 确认, Esc 取消"),
     };
     let input = if form.text.is_empty() {
         "█".to_string()
@@ -429,15 +543,6 @@ fn draw_form(frame: &mut Frame, area: Rect, form: &Form) {
         Paragraph::new(body).wrap(Wrap { trim: false }).block(Block::bordered().title(title)),
         popup,
     );
-}
-
-fn bar(done: i64, total: i64) -> String {
-    const WIDTH: usize = 10;
-    if total <= 0 {
-        return "░".repeat(WIDTH);
-    }
-    let fill = ((done.max(0) as usize) * WIDTH / total as usize).min(WIDTH);
-    format!("{}{}", "█".repeat(fill), "░".repeat(WIDTH - fill))
 }
 
 fn centered(area: Rect, width: u16, height: u16) -> Rect {
@@ -462,6 +567,10 @@ fn extract_url(text: &str) -> String {
         .find(|ch: char| ch.is_whitespace() || ch == ')' || ch == ']' || ch == '>')
         .unwrap_or(rest.len());
     rest[..end].trim_end_matches('.').to_string()
+}
+
+fn display_width(text: &str) -> usize {
+    text.chars().map(|ch| if (ch as u32) > 0x2E80 { 2 } else { 1 }).sum()
 }
 
 fn clip(text: &str, max: usize) -> String {

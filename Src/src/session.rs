@@ -6,6 +6,7 @@ use url::Url;
 use crate::error::{Error, Result};
 use crate::http;
 use crate::jar::RawJar;
+use crate::logbuf;
 
 const IP_LOGIN: &str = "https://login.cnki.net/TopLoginCore/api/loginapi/IpLoginFlushPo";
 pub const CNKI_HOME: &str = "https://www.cnki.net/";
@@ -100,6 +101,7 @@ async fn ip_login() -> Result<()> {
             "IP 登录失败: {msg}. 请连接校园网后再试, 不需要个人账号"
         )));
     }
+    let school = login.show_name.clone();
     if let Some(id) = crate::lane::current() {
         crate::lane::set_institution(id, login.show_name);
         if !crate::lane::has_login(id) {
@@ -116,6 +118,7 @@ async fn ip_login() -> Result<()> {
             ));
         }
     }
+    logbuf::line(format!("IP 登录 {school}"));
     Ok(())
 }
 

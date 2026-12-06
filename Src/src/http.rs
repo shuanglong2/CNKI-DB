@@ -21,41 +21,150 @@ struct Finger {
     sec_ch_ua: &'static str,
 }
 
-const FINGERS: &[Finger] = &[
-    Finger {
-        name: "Chrome131",
-        profile: Profile::Chrome131,
-        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        sec_ch_ua: "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"",
-    },
-    Finger {
-        name: "Chrome136",
-        profile: Profile::Chrome136,
-        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
-        sec_ch_ua: "\"Google Chrome\";v=\"136\", \"Chromium\";v=\"136\", \"Not_A Brand\";v=\"24\"",
-    },
-    Finger {
-        name: "Chrome140",
-        profile: Profile::Chrome140,
-        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
-        sec_ch_ua: "\"Google Chrome\";v=\"140\", \"Chromium\";v=\"140\", \"Not_A Brand\";v=\"24\"",
-    },
-    Finger {
-        name: "Chrome144",
-        profile: Profile::Chrome144,
-        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
-        sec_ch_ua: "\"Google Chrome\";v=\"144\", \"Chromium\";v=\"144\", \"Not_A Brand\";v=\"24\"",
-    },
-    Finger {
-        name: "Edge131",
-        profile: Profile::Edge131,
-        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
-        sec_ch_ua: "\"Microsoft Edge\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"",
-    },
+const LANGS: &[&str] = &[
+    "zh-CN,zh;q=0.9,en;q=0.8",
+    "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
+    "zh-CN,zh;q=0.9,zh-TW;q=0.8,en;q=0.7",
+    "zh-CN,zh;q=0.8,en-US;q=0.6,en;q=0.4",
+    "zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7",
 ];
+
+fn chrome(version: u32) -> Finger {
+    Finger {
+        name: match version {
+            131 => "Chrome131",
+            132 => "Chrome132",
+            133 => "Chrome133",
+            134 => "Chrome134",
+            135 => "Chrome135",
+            136 => "Chrome136",
+            137 => "Chrome137",
+            138 => "Chrome138",
+            139 => "Chrome139",
+            140 => "Chrome140",
+            141 => "Chrome141",
+            142 => "Chrome142",
+            143 => "Chrome143",
+            _ => "Chrome144",
+        },
+        profile: match version {
+            131 => Profile::Chrome131,
+            132 => Profile::Chrome132,
+            133 => Profile::Chrome133,
+            134 => Profile::Chrome134,
+            135 => Profile::Chrome135,
+            136 => Profile::Chrome136,
+            137 => Profile::Chrome137,
+            138 => Profile::Chrome138,
+            139 => Profile::Chrome139,
+            140 => Profile::Chrome140,
+            141 => Profile::Chrome141,
+            142 => Profile::Chrome142,
+            143 => Profile::Chrome143,
+            _ => Profile::Chrome144,
+        },
+        user_agent: match version {
+            131 => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            132 => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36",
+            133 => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+            134 => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+            135 => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+            136 => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
+            137 => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36",
+            138 => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36",
+            139 => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36",
+            140 => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+            141 => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36",
+            142 => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            143 => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36",
+            _ => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        },
+        sec_ch_ua: match version {
+            131 => "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"",
+            132 => "\"Google Chrome\";v=\"132\", \"Chromium\";v=\"132\", \"Not_A Brand\";v=\"24\"",
+            133 => "\"Google Chrome\";v=\"133\", \"Chromium\";v=\"133\", \"Not_A Brand\";v=\"24\"",
+            134 => "\"Google Chrome\";v=\"134\", \"Chromium\";v=\"134\", \"Not_A Brand\";v=\"24\"",
+            135 => "\"Google Chrome\";v=\"135\", \"Chromium\";v=\"135\", \"Not_A Brand\";v=\"24\"",
+            136 => "\"Google Chrome\";v=\"136\", \"Chromium\";v=\"136\", \"Not_A Brand\";v=\"24\"",
+            137 => "\"Google Chrome\";v=\"137\", \"Chromium\";v=\"137\", \"Not_A Brand\";v=\"24\"",
+            138 => "\"Google Chrome\";v=\"138\", \"Chromium\";v=\"138\", \"Not_A Brand\";v=\"24\"",
+            139 => "\"Google Chrome\";v=\"139\", \"Chromium\";v=\"139\", \"Not_A Brand\";v=\"24\"",
+            140 => "\"Google Chrome\";v=\"140\", \"Chromium\";v=\"140\", \"Not_A Brand\";v=\"24\"",
+            141 => "\"Google Chrome\";v=\"141\", \"Chromium\";v=\"141\", \"Not_A Brand\";v=\"24\"",
+            142 => "\"Google Chrome\";v=\"142\", \"Chromium\";v=\"142\", \"Not_A Brand\";v=\"24\"",
+            143 => "\"Google Chrome\";v=\"143\", \"Chromium\";v=\"143\", \"Not_A Brand\";v=\"24\"",
+            _ => "\"Google Chrome\";v=\"144\", \"Chromium\";v=\"144\", \"Not_A Brand\";v=\"24\"",
+        },
+    }
+}
+
+fn edge(version: u32) -> Finger {
+    Finger {
+        name: match version {
+            131 => "Edge131",
+            134 => "Edge134",
+            135 => "Edge135",
+            136 => "Edge136",
+            140 => "Edge140",
+            141 => "Edge141",
+            142 => "Edge142",
+            143 => "Edge143",
+            _ => "Edge144",
+        },
+        profile: match version {
+            131 => Profile::Edge131,
+            134 => Profile::Edge134,
+            135 => Profile::Edge135,
+            136 => Profile::Edge136,
+            140 => Profile::Edge140,
+            141 => Profile::Edge141,
+            142 => Profile::Edge142,
+            143 => Profile::Edge143,
+            _ => Profile::Edge144,
+        },
+        user_agent: match version {
+            131 => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
+            134 => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0",
+            135 => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36 Edg/135.0.0.0",
+            136 => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36 Edg/136.0.0.0",
+            140 => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 Edg/140.0.0.0",
+            141 => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36 Edg/141.0.0.0",
+            142 => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36 Edg/142.0.0.0",
+            143 => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0",
+            _ => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36 Edg/144.0.0.0",
+        },
+        sec_ch_ua: match version {
+            131 => "\"Microsoft Edge\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"",
+            134 => "\"Microsoft Edge\";v=\"134\", \"Chromium\";v=\"134\", \"Not_A Brand\";v=\"24\"",
+            135 => "\"Microsoft Edge\";v=\"135\", \"Chromium\";v=\"135\", \"Not_A Brand\";v=\"24\"",
+            136 => "\"Microsoft Edge\";v=\"136\", \"Chromium\";v=\"136\", \"Not_A Brand\";v=\"24\"",
+            140 => "\"Microsoft Edge\";v=\"140\", \"Chromium\";v=\"140\", \"Not_A Brand\";v=\"24\"",
+            141 => "\"Microsoft Edge\";v=\"141\", \"Chromium\";v=\"141\", \"Not_A Brand\";v=\"24\"",
+            142 => "\"Microsoft Edge\";v=\"142\", \"Chromium\";v=\"142\", \"Not_A Brand\";v=\"24\"",
+            143 => "\"Microsoft Edge\";v=\"143\", \"Chromium\";v=\"143\", \"Not_A Brand\";v=\"24\"",
+            _ => "\"Microsoft Edge\";v=\"144\", \"Chromium\";v=\"144\", \"Not_A Brand\";v=\"24\"",
+        },
+    }
+}
+
+fn fingers() -> &'static [Finger] {
+    use std::sync::OnceLock;
+    static FINGERS: OnceLock<Vec<Finger>> = OnceLock::new();
+    FINGERS.get_or_init(|| {
+        let mut list = Vec::new();
+        for version in [131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144] {
+            list.push(chrome(version));
+        }
+        for version in [131, 134, 135, 136, 140, 141, 142, 143, 144] {
+            list.push(edge(version));
+        }
+        list
+    })
+}
 
 struct Live {
     index: usize,
+    lang: usize,
     client: Arc<Client>,
 }
 
@@ -63,25 +172,51 @@ struct Snap {
     client: Arc<Client>,
     user_agent: &'static str,
     sec_ch_ua: &'static str,
+    accept_language: &'static str,
 }
 
 pub struct FingerClient {
     pub index: usize,
+    pub lang: usize,
     pub client: Arc<Client>,
     pub name: &'static str,
     pub user_agent: &'static str,
     pub sec_ch_ua: &'static str,
+    pub accept_language: &'static str,
 }
 
-pub fn open_finger(index: usize) -> Result<FingerClient> {
-    let index = index % FINGERS.len();
-    let finger = &FINGERS[index];
+pub fn deal(count: usize) -> Result<Vec<FingerClient>> {
+    let fingers = spread(fingers().len(), count);
+    let langs = spread(LANGS.len(), count);
+    fingers
+        .into_iter()
+        .zip(langs)
+        .map(|(finger, lang)| open_at(finger, lang))
+        .collect()
+}
+
+pub fn open_random(avoid: Option<usize>) -> Result<FingerClient> {
+    let mut finger = spread(fingers().len(), 1).pop().unwrap_or(0);
+    if Some(finger) == avoid {
+        finger = (finger + 1) % fingers().len().max(1);
+    }
+    let lang = spread(LANGS.len(), 1).pop().unwrap_or(0);
+    open_at(finger, lang)
+}
+
+fn open_at(index: usize, lang: usize) -> Result<FingerClient> {
+    let list = fingers();
+    let index = index % list.len();
+    let lang = lang % LANGS.len();
+    let finger = &list[index];
     Ok(FingerClient {
         index,
+        lang,
         client: build(index)?,
         name: finger.name,
         user_agent: finger.user_agent,
         sec_ch_ua: finger.sec_ch_ua,
+        accept_language: LANGS[lang],
     })
 }
 
@@ -91,7 +226,7 @@ fn gate() -> &'static Mutex<Option<Live>> {
 }
 
 fn build(index: usize) -> Result<Arc<Client>> {
-    let finger = &FINGERS[index];
+    let finger = &fingers()[index];
     let emulation = Emulation::builder()
         .profile(finger.profile)
         .platform(Platform::Windows)
@@ -115,21 +250,25 @@ fn snap() -> Result<Snap> {
             client: finger.client,
             user_agent: finger.user_agent,
             sec_ch_ua: finger.sec_ch_ua,
+            accept_language: finger.accept_language,
         });
     }
     let mut guard = gate().lock().unwrap_or_else(|err| err.into_inner());
     if guard.is_none() {
+        let opened = open_random(None)?;
         *guard = Some(Live {
-            index: 0,
-            client: build(0)?,
+            index: opened.index,
+            lang: opened.lang,
+            client: opened.client,
         });
     }
     let live = guard.as_ref().unwrap();
-    let finger = &FINGERS[live.index];
+    let finger = &fingers()[live.index];
     Ok(Snap {
         client: Arc::clone(&live.client),
         user_agent: finger.user_agent,
         sec_ch_ua: finger.sec_ch_ua,
+        accept_language: LANGS[live.lang % LANGS.len()],
     })
 }
 
@@ -138,14 +277,41 @@ pub fn reset_fingerprint() -> Result<String> {
         return crate::lane::rotate(id);
     }
     captcha::reset_client_uid();
-    let mut guard = gate().lock().unwrap_or_else(|err| err.into_inner());
-    let next = match guard.as_ref() {
-        Some(live) => (live.index + 1) % FINGERS.len(),
-        None => 1,
-    };
-    let client = build(next)?;
-    *guard = Some(Live { index: next, client });
-    Ok(FINGERS[next].name.to_string())
+    let avoid = gate()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .as_ref()
+        .map(|live| live.index);
+    let opened = open_random(avoid)?;
+    let name = opened.name.to_string();
+    *gate().lock().unwrap_or_else(|err| err.into_inner()) = Some(Live {
+        index: opened.index,
+        lang: opened.lang,
+        client: opened.client,
+    });
+    Ok(name)
+}
+
+fn spread(len: usize, count: usize) -> Vec<usize> {
+    let mut out = Vec::with_capacity(count);
+    let mut salt = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_nanos() as u64)
+        .unwrap_or(1);
+    let len = len.max(1);
+    while out.len() < count {
+        let mut deck: Vec<usize> = (0..len).collect();
+        for i in (1..deck.len()).rev() {
+            salt = salt
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(i as u64);
+            let j = (salt >> 33) as usize % (i + 1);
+            deck.swap(i, j);
+        }
+        out.extend(deck);
+    }
+    out.truncate(count);
+    out
 }
 
 pub struct CnkiResponse {
@@ -291,7 +457,7 @@ async fn round_trip(req: &Prepared) -> Result<CnkiResponse> {
     builder = builder
         .header("User-Agent", snap.user_agent)
         .header("Accept", accept)
-        .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+        .header("Accept-Language", snap.accept_language)
         .header("Sec-Ch-Ua", snap.sec_ch_ua)
         .header("Sec-Ch-Ua-Mobile", "?0")
         .header("Sec-Ch-Ua-Platform", "\"Windows\"");

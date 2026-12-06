@@ -28,27 +28,30 @@ async fn main() -> Result<()> {
         check().await?;
         return Ok(());
     }
+    logbuf::open()?;
     let db = store::open()?;
     store::recover(&db)?;
     lane::init()?;
+    for view in lane::snapshot() {
+        logbuf::line(format!("通道 {} {} {}", view.pool, view.index, view.finger));
+    }
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     worker::bind_scan(tx);
     let scan_db = db.clone();
     tokio::spawn(async move {
         worker::scan_loop(scan_db, rx).await;
     });
-    for stage in [worker::Stage::Meta, worker::Stage::Mineru] {
+    let mineru_db = db.clone();
+    tokio::spawn(async move {
+        worker::run_stage(mineru_db, worker::Stage::Mineru).await;
+    });
+    for id in 0..lane::META {
         let worker_db = db.clone();
         tokio::spawn(async move {
-            worker::run_stage(worker_db, stage).await;
+            lane::scope(id, worker::run_stage(worker_db, worker::Stage::Meta)).await;
         });
     }
-    for id in 0..lane::LANES {
-        let worker_db = db.clone();
-        tokio::spawn(async move {
-            lane::scope(id, worker::run_stage(worker_db, worker::Stage::Pdf)).await;
-        });
-    }
+    worker::spawn_pdf(db.clone());
     tui::run(db).await
 }
 

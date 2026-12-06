@@ -23,6 +23,20 @@ pub struct JournalRow {
     pub total: i64,
     pub stored: i64,
     pub failed: i64,
+    pub years: Vec<YearStat>,
+}
+
+pub struct YearStat {
+    pub year: i32,
+    pub papers: i64,
+    pub stored: i64,
+    pub nopdf: i64,
+    pub catalog: i64,
+}
+
+pub struct AddOutcome {
+    pub restored: bool,
+    pub name: String,
 }
 
 pub struct Totals {
@@ -88,7 +102,7 @@ pub struct ListedPaper {
 
 pub fn open() -> Result<Db> {
     let conn = Connection::open(paths::meta_db())?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.busy_timeout(std::time::Duration::from_secs(20))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.execute_batch(
         "
@@ -107,7 +121,23 @@ pub fn open() -> Result<Db> {
         INSERT INTO app (key, value) VALUES ('paused', '1') ON CONFLICT (key) DO NOTHING;
         ",
     )?;
+    ensure_hidden(&conn)?;
     Ok(Db(Arc::new(Mutex::new(conn))))
+}
+
+fn ensure_hidden(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(journals)")?;
+    let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for name in names {
+        if name? == "hidden" {
+            return Ok(());
+        }
+    }
+    conn.execute(
+        "ALTER TABLE journals ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0",
+        [],
+    )?;
+    Ok(())
 }
 
 pub fn recover(db: &Db) -> Result<()> {
@@ -140,48 +170,46 @@ pub fn set_paused(db: &Db, paused: bool) -> Result<()> {
     })
 }
 
-pub fn add_journal(db: &Db, navi_url: &str) -> Result<()> {
+pub fn add_journal(db: &Db, navi_url: &str) -> Result<AddOutcome> {
     let navi_url = navi_url.trim();
     if !navi_url.contains("cnki.net") {
         return Err(Error::msg("需要知网期刊导航链接"));
     }
     with(db, |conn| {
-        let inserted = conn.execute(
-            "INSERT INTO journals (navi_url, pykm, name, updated_at) VALUES (?1, NULL, '', ?2)
-             ON CONFLICT(navi_url) DO NOTHING",
+        let existing: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT hidden, name FROM journals WHERE navi_url = ?1",
+                [navi_url],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((hidden, name)) = existing {
+            if hidden == 0 {
+                return Err(Error::msg("这个期刊链接已经在列表里"));
+            }
+            conn.execute(
+                "UPDATE journals SET hidden = 0, updated_at = ?1 WHERE navi_url = ?2",
+                params![now(), navi_url],
+            )?;
+            return Ok(AddOutcome { restored: true, name });
+        }
+        conn.execute(
+            "INSERT INTO journals (navi_url, pykm, name, updated_at, hidden) VALUES (?1, NULL, '', ?2, 0)",
             params![navi_url, now()],
         )?;
-        if inserted == 0 {
-            return Err(Error::msg("这个期刊链接已经在列表里"));
-        }
-        Ok(())
+        Ok(AddOutcome {
+            restored: false,
+            name: String::new(),
+        })
     })
 }
 
 pub fn delete_journal(db: &Db, navi_url: &str) -> Result<()> {
     with(db, |conn| {
-        let pykm: Option<String> = conn
-            .query_row(
-                "SELECT coalesce(pykm, '') FROM journals WHERE navi_url = ?1",
-                [navi_url],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(pykm) = pykm else {
-            return Ok(());
-        };
-        if !pykm.is_empty() {
-            let others: i64 = conn.query_row(
-                "SELECT count(*) FROM journals WHERE pykm = ?1 AND navi_url != ?2",
-                params![pykm, navi_url],
-                |row| row.get(0),
-            )?;
-            if others == 0 {
-                let table = table_name(&pykm)?;
-                conn.execute_batch(&format!("DROP TABLE IF EXISTS {table}"))?;
-            }
-        }
-        conn.execute("DELETE FROM journals WHERE navi_url = ?1", [navi_url])?;
+        conn.execute(
+            "UPDATE journals SET hidden = 1 WHERE navi_url = ?1",
+            [navi_url],
+        )?;
         Ok(())
     })
 }
@@ -189,7 +217,9 @@ pub fn delete_journal(db: &Db, navi_url: &str) -> Result<()> {
 pub fn journals(db: &Db) -> Result<Vec<JournalRow>> {
     with(db, |conn| {
         let mut stmt = conn.prepare(
-            "SELECT navi_url, coalesce(pykm, ''), name FROM journals ORDER BY updated_at DESC, navi_url",
+            "SELECT navi_url, coalesce(pykm, ''), name FROM journals
+             WHERE hidden = 0
+             ORDER BY updated_at DESC, navi_url",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((
@@ -206,6 +236,7 @@ pub fn journals(db: &Db) -> Result<Vec<JournalRow>> {
         let mut out = Vec::new();
         for (navi_url, pykm, name) in listed {
             let (total, stored, failed) = counts(conn, &pykm)?;
+            let years = year_stats(conn, &pykm)?;
             out.push(JournalRow {
                 navi_url,
                 pykm,
@@ -213,6 +244,7 @@ pub fn journals(db: &Db) -> Result<Vec<JournalRow>> {
                 total,
                 stored,
                 failed,
+                years,
             });
         }
         Ok(out)
@@ -228,7 +260,7 @@ pub fn queue(db: &Db, kind: QueueKind) -> Result<(i64, Vec<QueueItem>)> {
     with(db, |conn| {
         let mut total = 0i64;
         let mut items = Vec::new();
-        for name in paper_tables(conn)? {
+        for name in visible_tables(conn)? {
             let count: i64 = conn.query_row(&format!("SELECT count(*) FROM {name} WHERE {filter}"), [], |row| row.get(0))?;
             total += count;
             let mut stmt = conn.prepare(&format!(
@@ -267,7 +299,7 @@ pub fn totals(db: &Db) -> Result<Totals> {
             stored: 0,
             failed: 0,
         };
-        for name in paper_tables(conn)? {
+        for name in visible_tables(conn)? {
             let row = conn.query_row(
                 &format!(
                     "SELECT count(*),
@@ -304,7 +336,7 @@ pub fn totals(db: &Db) -> Result<Totals> {
 pub fn recent_failures(db: &Db, limit: usize) -> Result<Vec<FailItem>> {
     with(db, |conn| {
         let mut items = Vec::new();
-        for name in paper_tables(conn)? {
+        for name in visible_tables(conn)? {
             let mut stmt = conn.prepare(&format!(
                 "SELECT paper_id, title, error FROM {name}
                  WHERE error != ''
@@ -503,7 +535,7 @@ pub fn release(db: &Db, pykm: &str, paper_id: &str) -> Result<()> {
 
 pub fn clear_errors(db: &Db) -> Result<()> {
     with(db, |conn| {
-        for name in paper_tables(conn)? {
+        for name in visible_tables(conn)? {
             conn.execute(
                 &format!(
                     "UPDATE {name} SET error = '', busy = 0,
@@ -570,7 +602,7 @@ fn claim_one(conn: &Connection, table: &str, pykm: &str, name: &str, stage: &str
 fn journal_keys(conn: &Connection) -> Result<Vec<(String, String)>> {
     let mut stmt = conn.prepare(
         "SELECT pykm, name FROM journals
-         WHERE pykm IS NOT NULL AND pykm != ''
+         WHERE pykm IS NOT NULL AND pykm != '' AND hidden = 0
          ORDER BY updated_at DESC",
     )?;
     let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
@@ -600,6 +632,51 @@ fn counts(conn: &Connection, pykm: &str) -> Result<(i64, i64, i64)> {
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     Ok(row)
+}
+
+fn year_stats(conn: &Connection, pykm: &str) -> Result<Vec<YearStat>> {
+    if pykm.is_empty() {
+        return Ok(Vec::new());
+    }
+    let table = table_name(pykm)?;
+    if !table_exists(conn, &table)? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(&format!(
+        "SELECT year, count(*),
+                count(CASE WHEN sync = '入库' THEN 1 END),
+                count(CASE WHEN sync = '无PDF' THEN 1 END),
+                count(CASE WHEN sync = '' THEN 1 END)
+         FROM {table}
+         WHERE year > 0
+         GROUP BY year
+         ORDER BY year DESC"
+    ))?;
+    let rows = stmt.query_map([], |row| {
+        Ok(YearStat {
+            year: row.get(0)?,
+            papers: row.get(1)?,
+            stored: row.get(2)?,
+            nopdf: row.get(3)?,
+            catalog: row.get(4)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn visible_tables(conn: &Connection) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for (pykm, _) in journal_keys(conn)? {
+        let table = table_name(&pykm)?;
+        if table_exists(conn, &table)? {
+            out.push(table);
+        }
+    }
+    Ok(out)
 }
 
 fn create_paper_table(conn: &Connection, pykm: &str) -> Result<()> {
