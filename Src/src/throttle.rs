@@ -19,6 +19,10 @@ fn jitter_ms(span: u64) -> u64 {
 }
 
 pub async fn wait_turn() {
+    if crate::lane::current().is_some() {
+        crate::lane::pace_http().await;
+        return;
+    }
     let delay = {
         let mut gate = THROTTLE.lock().unwrap_or_else(|err| err.into_inner());
         let gap = Duration::from_millis(1200 + jitter_ms(900));
@@ -35,6 +39,10 @@ pub async fn wait_turn() {
 }
 
 pub async fn wait_pdf() {
+    if crate::lane::current().is_some() {
+        crate::lane::pace_pdf().await;
+        return;
+    }
     let delay = {
         let mut gate = PDF_AT.lock().unwrap_or_else(|err| err.into_inner());
         let gap = Duration::from_millis(11000 + jitter_ms(3000));

@@ -31,14 +31,24 @@ fn lock() -> std::sync::MutexGuard<'static, State> {
 }
 
 pub fn header_for(url: &Url) -> String {
+    if let Some(id) = crate::lane::current() {
+        return crate::lane::header_for(id, url);
+    }
     lock().jar.header_for(url)
 }
 
 pub fn ingest(url: &Url, headers: &[String]) {
+    if let Some(id) = crate::lane::current() {
+        crate::lane::ingest(id, url, headers);
+        return;
+    }
     lock().jar.ingest(url, headers);
 }
 
 pub fn institution() -> String {
+    if let Some(id) = crate::lane::current() {
+        return crate::lane::institution(id);
+    }
     lock().institution.clone()
 }
 
@@ -57,14 +67,21 @@ fn logged_in(state: &State) -> bool {
 }
 
 pub async fn check_login() -> Result<()> {
-    if logged_in(&lock()) {
+    let ready = if let Some(id) = crate::lane::current() {
+        crate::lane::has_login(id)
+    } else {
+        logged_in(&lock())
+    };
+    if ready {
         return Ok(());
     }
     refresh().await
 }
 
 pub async fn refresh() -> Result<()> {
-    {
+    if let Some(id) = crate::lane::current() {
+        crate::lane::clear_session(id);
+    } else {
         let mut state = lock();
         state.jar.clear();
         state.institution.clear();
@@ -83,7 +100,14 @@ async fn ip_login() -> Result<()> {
             "IP 登录失败: {msg}. 请连接校园网后再试, 不需要个人账号"
         )));
     }
-    {
+    if let Some(id) = crate::lane::current() {
+        crate::lane::set_institution(id, login.show_name);
+        if !crate::lane::has_login(id) {
+            return Err(Error::msg(
+                "IP 登录返回成功, 但没有 LID 会话, 请确认当前电脑连着校园网",
+            ));
+        }
+    } else {
         let mut state = lock();
         state.institution = login.show_name;
         if !logged_in(&state) {

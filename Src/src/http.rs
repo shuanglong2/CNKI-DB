@@ -65,6 +65,26 @@ struct Snap {
     sec_ch_ua: &'static str,
 }
 
+pub struct FingerClient {
+    pub index: usize,
+    pub client: Arc<Client>,
+    pub name: &'static str,
+    pub user_agent: &'static str,
+    pub sec_ch_ua: &'static str,
+}
+
+pub fn open_finger(index: usize) -> Result<FingerClient> {
+    let index = index % FINGERS.len();
+    let finger = &FINGERS[index];
+    Ok(FingerClient {
+        index,
+        client: build(index)?,
+        name: finger.name,
+        user_agent: finger.user_agent,
+        sec_ch_ua: finger.sec_ch_ua,
+    })
+}
+
 fn gate() -> &'static Mutex<Option<Live>> {
     static GATE: Mutex<Option<Live>> = Mutex::new(None);
     &GATE
@@ -89,6 +109,14 @@ fn build(index: usize) -> Result<Arc<Client>> {
 }
 
 fn snap() -> Result<Snap> {
+    if let Some(id) = crate::lane::current() {
+        let finger = crate::lane::http_of(id);
+        return Ok(Snap {
+            client: finger.client,
+            user_agent: finger.user_agent,
+            sec_ch_ua: finger.sec_ch_ua,
+        });
+    }
     let mut guard = gate().lock().unwrap_or_else(|err| err.into_inner());
     if guard.is_none() {
         *guard = Some(Live {
@@ -105,7 +133,10 @@ fn snap() -> Result<Snap> {
     })
 }
 
-pub fn reset_fingerprint() -> Result<&'static str> {
+pub fn reset_fingerprint() -> Result<String> {
+    if let Some(id) = crate::lane::current() {
+        return crate::lane::rotate(id);
+    }
     captcha::reset_client_uid();
     let mut guard = gate().lock().unwrap_or_else(|err| err.into_inner());
     let next = match guard.as_ref() {
@@ -114,7 +145,7 @@ pub fn reset_fingerprint() -> Result<&'static str> {
     };
     let client = build(next)?;
     *guard = Some(Live { index: next, client });
-    Ok(FINGERS[next].name)
+    Ok(FINGERS[next].name.to_string())
 }
 
 pub struct CnkiResponse {

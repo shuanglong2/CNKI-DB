@@ -25,6 +25,21 @@ pub struct JournalRow {
     pub failed: i64,
 }
 
+pub struct Totals {
+    pub papers: i64,
+    pub waiting_meta: i64,
+    pub waiting_pdf: i64,
+    pub waiting_mineru: i64,
+    pub stored: i64,
+    pub failed: i64,
+}
+
+pub struct FailItem {
+    pub paper_id: String,
+    pub title: String,
+    pub error: String,
+}
+
 pub struct QueueItem {
     pub year: i32,
     pub issue: String,
@@ -239,6 +254,76 @@ pub fn queue(db: &Db, kind: QueueKind) -> Result<(i64, Vec<QueueItem>)> {
         items.sort_by(|a, b| b.year.cmp(&a.year).then_with(|| b.issue.cmp(&a.issue)));
         items.truncate(40);
         Ok((total, items))
+    })
+}
+
+pub fn totals(db: &Db) -> Result<Totals> {
+    with(db, |conn| {
+        let mut totals = Totals {
+            papers: 0,
+            waiting_meta: 0,
+            waiting_pdf: 0,
+            waiting_mineru: 0,
+            stored: 0,
+            failed: 0,
+        };
+        for name in paper_tables(conn)? {
+            let row = conn.query_row(
+                &format!(
+                    "SELECT count(*),
+                            count(CASE WHEN sync = '' THEN 1 END),
+                            count(CASE WHEN sync IN ('元数据', '无PDF') THEN 1 END),
+                            count(CASE WHEN sync IN ('PDF', 'Markdown') THEN 1 END),
+                            count(CASE WHEN sync = '入库' THEN 1 END),
+                            count(CASE WHEN error != '' THEN 1 END)
+                     FROM {name}"
+                ),
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                },
+            )?;
+            totals.papers += row.0;
+            totals.waiting_meta += row.1;
+            totals.waiting_pdf += row.2;
+            totals.waiting_mineru += row.3;
+            totals.stored += row.4;
+            totals.failed += row.5;
+        }
+        Ok(totals)
+    })
+}
+
+pub fn recent_failures(db: &Db, limit: usize) -> Result<Vec<FailItem>> {
+    with(db, |conn| {
+        let mut items = Vec::new();
+        for name in paper_tables(conn)? {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT paper_id, title, error FROM {name}
+                 WHERE error != ''
+                 ORDER BY rowid DESC
+                 LIMIT ?1"
+            ))?;
+            let rows = stmt.query_map(params![limit as i64], |row| {
+                Ok(FailItem {
+                    paper_id: row.get(0)?,
+                    title: row.get(1)?,
+                    error: row.get(2)?,
+                })
+            })?;
+            for row in rows {
+                items.push(row?);
+            }
+        }
+        items.truncate(limit);
+        Ok(items)
     })
 }
 

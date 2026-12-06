@@ -338,6 +338,9 @@ fn code_ok(code: &Value) -> bool {
 }
 
 fn client_uid() -> String {
+    if let Some(id) = crate::lane::current() {
+        return crate::lane::client_uid(id);
+    }
     let mut uid = uid_slot().lock().unwrap_or_else(|err| err.into_inner());
     if uid.is_empty() {
         *uid = uuid::Uuid::new_v4().to_string();
@@ -346,6 +349,10 @@ fn client_uid() -> String {
 }
 
 pub fn reset_client_uid() {
+    if let Some(id) = crate::lane::current() {
+        crate::lane::reset_uid(id);
+        return;
+    }
     let mut uid = uid_slot().lock().unwrap_or_else(|err| err.into_inner());
     *uid = uuid::Uuid::new_v4().to_string();
 }

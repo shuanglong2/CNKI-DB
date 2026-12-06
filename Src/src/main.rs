@@ -4,6 +4,7 @@ mod download;
 mod error;
 mod http;
 mod jar;
+mod lane;
 mod logbuf;
 mod meta;
 mod mineru;
@@ -29,16 +30,23 @@ async fn main() -> Result<()> {
     }
     let db = store::open()?;
     store::recover(&db)?;
+    lane::init()?;
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     worker::bind_scan(tx);
     let scan_db = db.clone();
     tokio::spawn(async move {
         worker::scan_loop(scan_db, rx).await;
     });
-    for stage in [worker::Stage::Meta, worker::Stage::Pdf, worker::Stage::Mineru] {
+    for stage in [worker::Stage::Meta, worker::Stage::Mineru] {
         let worker_db = db.clone();
         tokio::spawn(async move {
             worker::run_stage(worker_db, stage).await;
+        });
+    }
+    for id in 0..lane::LANES {
+        let worker_db = db.clone();
+        tokio::spawn(async move {
+            lane::scope(id, worker::run_stage(worker_db, worker::Stage::Pdf)).await;
         });
     }
     tui::run(db).await

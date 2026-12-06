@@ -123,22 +123,41 @@ async fn step_meta(db: &Db, slot: &mut PgSlot) -> Result<bool> {
 
 async fn step_pdf(db: &Db, slot: &mut PgSlot) -> Result<bool> {
     let Some(job) = store::claim(db, &[SYNC_META])? else {
+        crate::lane::idle();
         return Ok(false);
     };
+    crate::lane::working(&job.paper_id, &job.title);
     if let Err(err) = pdf_one(db, slot, &job).await {
         note_pg(slot, db, &job, Stage::Pdf, err)?;
     }
+    crate::lane::idle();
     Ok(true)
 }
 
-async fn step_mineru(db: &Db, slot: &mut PgSlot, token_logged: &mut bool) -> Result<bool> {
+async fn claim_pdf_batch(db: &Db) -> Result<Vec<PaperJob>> {
     let mut claimed = Vec::new();
-    for _ in 0..4 {
+    while claimed.len() < 8 {
         match store::claim(db, &[SYNC_PDF])? {
             Some(job) => claimed.push(job),
             None => break,
         }
     }
+    if claimed.is_empty() || claimed.len() >= 8 {
+        return Ok(claimed);
+    }
+    crate::lane::set_batch(format!("MinerU 凑批 {}/8", claimed.len()));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    while claimed.len() < 8 {
+        match store::claim(db, &[SYNC_PDF])? {
+            Some(job) => claimed.push(job),
+            None => break,
+        }
+    }
+    Ok(claimed)
+}
+
+async fn step_mineru(db: &Db, slot: &mut PgSlot, token_logged: &mut bool) -> Result<bool> {
+    let mut claimed = claim_pdf_batch(db).await?;
     if claimed.is_empty() {
         let Some(job) = store::claim(db, &[SYNC_MD])? else {
             return Ok(false);
@@ -164,12 +183,14 @@ async fn step_mineru(db: &Db, slot: &mut PgSlot, token_logged: &mut bool) -> Res
         }
     }
     if slot.hold || jobs.is_empty() {
+        crate::lane::set_batch(String::new());
         for job in &waiting {
             store::release(db, &job.pykm, &job.paper_id)?;
         }
         return Ok(true);
     }
     if std::env::var("MINERU_TOKEN").unwrap_or_default().trim().is_empty() {
+        crate::lane::set_batch(String::new());
         for job in &waiting {
             store::release(db, &job.pykm, &job.paper_id)?;
         }
@@ -181,7 +202,10 @@ async fn step_mineru(db: &Db, slot: &mut PgSlot, token_logged: &mut bool) -> Res
         return Ok(false);
     }
     logbuf::line(format!("MinerU 批量 {} 篇", jobs.len()));
-    match mineru::convert_many(&jobs).await {
+    crate::lane::set_batch(format!("MinerU 转换 {} 篇", jobs.len()));
+    let converted = mineru::convert_many(&jobs).await;
+    crate::lane::set_batch(String::new());
+    match converted {
         Ok(items) => {
             let mut jobs_left = waiting.into_iter();
             for result in items {
@@ -339,7 +363,11 @@ async fn pdf_one(db: &Db, slot: &mut PgSlot, job: &PaperJob) -> Result<()> {
             href: None,
         },
     )?;
-    logbuf::line(format!("PDF {} {bytes}", job.paper_id));
+    let lane_no = crate::lane::current().map(|id| id + 1);
+    logbuf::line(match lane_no {
+        Some(no) => format!("PDF {no} {} {bytes}", job.paper_id),
+        None => format!("PDF {} {bytes}", job.paper_id),
+    });
     Ok(())
 }
 
