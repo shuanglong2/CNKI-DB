@@ -270,7 +270,7 @@ async fn claim_pdf_batch(db: &Db) -> Result<Vec<PaperJob>> {
 }
 
 async fn step_mineru(db: &Db, slot: &mut PgSlot, token_logged: &mut bool) -> Result<bool> {
-    let mut claimed = claim_pdf_batch(db).await?;
+    let claimed = claim_pdf_batch(db).await?;
     if claimed.is_empty() {
         let Some(job) = store::claim(db, &[SYNC_MD])? else {
             return Ok(false);

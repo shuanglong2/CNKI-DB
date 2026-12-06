@@ -275,7 +275,7 @@ fn draw(
     let download_title = if batch.is_empty() {
         format!("下载 {}", lane::PDF)
     } else {
-        batch.clone()
+        batch.to_string()
     };
     draw_pool(frame, right[1], "下载", lane::PDF, lanes, &download_title);
     draw_failures(frame, right[2], failures, totals.failed);
