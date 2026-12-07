@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::gpui_component::scroll::ScrollableElement;
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::sidebar::{
     Sidebar, SidebarFooter, SidebarGroup, SidebarHeader, SidebarMenu, SidebarMenuItem,
