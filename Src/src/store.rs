@@ -16,6 +16,7 @@ pub const SYNC_NOPDF: &str = "无PDF";
 #[derive(Clone)]
 pub struct Db(Arc<Mutex<Connection>>);
 
+#[derive(Clone)]
 pub struct JournalRow {
     pub navi_url: String,
     pub pykm: String,
@@ -26,6 +27,7 @@ pub struct JournalRow {
     pub years: Vec<YearStat>,
 }
 
+#[derive(Clone)]
 pub struct YearStat {
     pub year: i32,
     pub papers: i64,
@@ -54,6 +56,7 @@ pub struct FailItem {
     pub error: String,
 }
 
+#[derive(Clone)]
 pub struct QueueItem {
     pub year: i32,
     pub issue: String,

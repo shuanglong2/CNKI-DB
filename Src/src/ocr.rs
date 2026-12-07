@@ -6,7 +6,7 @@ use serde_json::Value;
 use wreq::redirect::Policy;
 use wreq::Client;
 
-use crate::config::{self, OcrBackend};
+use crate::config::OcrBackend;
 use crate::error::{Error, Result};
 
 pub struct BBox {
@@ -18,7 +18,7 @@ pub struct BBox {
 
 pub async fn status(backend: &OcrBackend) -> Result<Vec<String>> {
     let data = request(backend, "GET", "/status", None).await?;
-    let features = data["enabled_features"]
+    let features: Vec<String> = data["enabled_features"]
         .as_array()
         .map(|items| {
             items
