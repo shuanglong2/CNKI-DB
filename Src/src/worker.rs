@@ -247,23 +247,37 @@ async fn step_meta(db: &Db, slot: &mut PgSlot) -> Result<bool> {
     Ok(true)
 }
 
-async fn claim_pdf_batch(db: &Db) -> Result<Vec<PaperJob>> {
-    let mut claimed = Vec::new();
-    while claimed.len() < 8 {
+const MINERU_BATCH: usize = 50;
+
+fn pull_pdf(db: &Db, claimed: &mut Vec<PaperJob>) -> Result<()> {
+    while claimed.len() < MINERU_BATCH {
         match store::claim(db, &[SYNC_PDF])? {
             Some(job) => claimed.push(job),
             None => break,
         }
     }
-    if claimed.is_empty() || claimed.len() >= 8 {
+    Ok(())
+}
+
+fn downloads_busy() -> bool {
+    crate::lane::snapshot()
+        .iter()
+        .any(|lane| lane.pool == "下载" && lane.phase != "空闲")
+}
+
+async fn claim_pdf_batch(db: &Db) -> Result<Vec<PaperJob>> {
+    let mut claimed = Vec::new();
+    pull_pdf(db, &mut claimed)?;
+    if claimed.is_empty() || claimed.len() >= MINERU_BATCH {
         return Ok(claimed);
     }
-    crate::lane::set_batch(format!("MinerU 凑批 {}/8", claimed.len()));
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    while claimed.len() < 8 {
-        match store::claim(db, &[SYNC_PDF])? {
-            Some(job) => claimed.push(job),
-            None => break,
+    for _ in 0..90 {
+        crate::lane::set_batch(format!("MinerU 凑批 {}/{MINERU_BATCH}", claimed.len()));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let before = claimed.len();
+        pull_pdf(db, &mut claimed)?;
+        if claimed.len() >= MINERU_BATCH || (claimed.len() == before && !downloads_busy()) {
+            break;
         }
     }
     Ok(claimed)

@@ -10,6 +10,7 @@ use crate::jar::RawJar;
 pub const META: usize = 8;
 pub const PDF: usize = 16;
 
+#[derive(Clone)]
 pub struct LaneView {
     pub pool: &'static str,
     pub index: usize,

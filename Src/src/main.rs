@@ -1,5 +1,6 @@
 mod captcha;
 mod catalog;
+mod config;
 mod download;
 mod error;
 mod http;
@@ -15,20 +16,24 @@ mod search;
 mod session;
 mod store;
 mod throttle;
-mod tui;
+mod ui;
 mod worker;
 
 use std::path::Path;
 
 use crate::error::{Error, Result};
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    config::load_and_apply()?;
     if std::env::args().any(|arg| arg == "--check") {
-        check().await?;
-        return Ok(());
+        return tokio::runtime::Runtime::new()?.block_on(check());
     }
     logbuf::open()?;
+    logbuf::line(format!("配置 {}", config::path().display()));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let _guard = runtime.enter();
     let db = store::open()?;
     store::recover(&db)?;
     lane::init()?;
@@ -52,7 +57,8 @@ async fn main() -> Result<()> {
         });
     }
     worker::spawn_pdf(db.clone());
-    tui::run(db).await
+    ui::run(db);
+    Ok(())
 }
 
 async fn check() -> Result<()> {

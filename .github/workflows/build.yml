@@ -68,11 +68,34 @@ jobs:
     if: success()
     runs-on: ubuntu-latest
     steps:
-      - name: release actions cache
+      - name: drop stale actions caches
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh cache list --limit 200 --json id --jq '.[].id' | while read -r id; do
-            [ -n "$id" ] || continue
-            gh cache delete "$id" || true
-          done
+          python3 - << 'PY'
+          import json, subprocess
+          from collections import defaultdict
+          raw = subprocess.check_output(
+              ["gh", "cache", "list", "--limit", "200", "--json", "id,key,createdAt"],
+              text=True,
+          )
+          caches = json.loads(raw or "[]")
+
+          def family(key):
+              if key.startswith("upx-"):
+                  return "upx"
+              if "win-x64-release" in key:
+                  return "cargo"
+              return key
+
+          groups = defaultdict(list)
+          for item in caches:
+              groups[family(item["key"])].append(item)
+          for items in groups.values():
+              items.sort(key=lambda item: item.get("createdAt") or "", reverse=True)
+              keep = items[0]
+              print(f"keep {keep['id']} {keep['key']}")
+              for stale in items[1:]:
+                  print(f"delete {stale['id']} {stale['key']}")
+                  subprocess.run(["gh", "cache", "delete", str(stale["id"])], check=False)
+          PY
