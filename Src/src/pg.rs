@@ -85,19 +85,8 @@ impl Pg {
     }
 
     pub async fn ping(&self) -> Result<String> {
-        let row = self
-            .client
-            .query_one(
-                "SELECT current_database()::text,
-                        CASE
-                            WHEN to_regclass('public.schema_meta') IS NULL THEN 0
-                            ELSE coalesce((SELECT version FROM schema_meta LIMIT 1), 0)
-                        END",
-                &[],
-            )
-            .await?;
-        let name: String = row.get(0);
-        let version: i32 = row.get(1);
+        let name: String = self.client.query_one("SELECT current_database()::text", &[]).await?.get(0);
+        let version = self.version().await?;
         if version != SCHEMA_VERSION {
             return Err(Error::msg("数据库结构不是当前版本"));
         }
@@ -268,13 +257,15 @@ impl Pg {
     async fn version(&self) -> Result<i32> {
         let row = self
             .client
-            .query_one(
-                "SELECT CASE
-                    WHEN to_regclass('public.schema_meta') IS NULL THEN 0
-                    ELSE coalesce((SELECT version FROM schema_meta LIMIT 1), 0)
-                 END",
-                &[],
-            )
+            .query_one("SELECT to_regclass('public.schema_meta')::text", &[])
+            .await?;
+        let name: Option<String> = row.get(0);
+        if name.is_none() {
+            return Ok(0);
+        }
+        let row = self
+            .client
+            .query_one("SELECT coalesce((SELECT version FROM schema_meta LIMIT 1), 0)", &[])
             .await?;
         Ok(row.get(0))
     }
@@ -477,6 +468,10 @@ fn blank_owned(value: &str) -> Option<String> {
 }
 
 const INSTALL_SQL: &str = "
+DROP TABLE IF EXISTS paper_references CASCADE;
+DROP TABLE IF EXISTS paper_images CASCADE;
+DROP TABLE IF EXISTS paper_affiliations CASCADE;
+DROP TABLE IF EXISTS paper_authors CASCADE;
 DROP TABLE IF EXISTS papers CASCADE;
 DROP TABLE IF EXISTS journal_years CASCADE;
 DROP TABLE IF EXISTS journals CASCADE;
