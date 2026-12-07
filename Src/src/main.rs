@@ -9,6 +9,7 @@ mod lane;
 mod logbuf;
 mod meta;
 mod mineru;
+mod ocr;
 mod paper;
 mod paths;
 mod pg;
@@ -63,16 +64,10 @@ fn main() -> Result<()> {
 
 async fn check() -> Result<()> {
     let root = paths::runtime_dir();
-    for name in ["common.json", "common.onnx", "common_det.onnx"] {
-        let path = root.join(name);
-        let len = std::fs::metadata(&path)
-            .map_err(|_| Error::msg(format!("缺少运行目录中的 {}", path.display())))?
-            .len();
-        if len == 0 {
-            return Err(Error::msg(format!("{} 是空文件", path.display())));
-        }
-        println!("model {name} {len}");
-    }
+    let backend = config::load_and_apply()?.active()?;
+    println!("ocr {} {} {}", backend.name, backend.protocol, backend.url);
+    let features = ocr::status(&backend).await?;
+    println!("ocr features {}", features.join(","));
     let db = store::open()?;
     store::recover(&db)?;
     println!("sqlite {}", paths::meta_db().display());

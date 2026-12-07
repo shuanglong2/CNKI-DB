@@ -1,10 +1,9 @@
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use cipher::block_padding::Pkcs7;
 use cipher::{BlockEncryptMut, KeyInit};
-use ddddocr::{BBox, CharacterProbability, Charset, Ddddocr};
 use image::{DynamicImage, GenericImageView};
 use serde::Serialize;
 use serde_json::Value;
@@ -13,20 +12,14 @@ use url::Url;
 use crate::error::{Error, Result};
 use crate::http;
 use crate::logbuf;
-use crate::paths;
+use crate::ocr::{self, BBox};
 
 const VERIFY_GET: &str = "https://kns.cnki.net/verify-api/get";
 const VERIFY_CHECK: &str = "https://kns.cnki.net/verify-api/web/check";
 const ATTEMPTS: u8 = 3;
 
-struct Models {
-    ocr: Ddddocr<'static>,
-    det: Ddddocr<'static>,
-}
-
 struct Hit {
     text: String,
-    prob: CharacterProbability,
     point: Point,
 }
 
@@ -244,7 +237,7 @@ async fn click_once(
     }
     let image = decode_image(data["originalImageBase64"].as_str().unwrap_or(""))?;
     logbuf::line(format!("知网点选验证, 依次点击 {}", words.join(" ")));
-    let points = locate_points(&image, &words)?;
+    let points = locate_points(&image, &words).await?;
     let plain = serde_json::to_string(&points).map_err(|err| Error::msg(err.to_string()))?;
     let point_json = encrypt_point(&plain, data["secretKey"].as_str().unwrap_or(""))?;
     let token = data["token"].as_str().unwrap_or("");
@@ -386,69 +379,31 @@ fn decode_image(raw: &str) -> Result<Vec<u8>> {
     }
 }
 
-fn read_beside_exe(name: &str) -> Result<Vec<u8>> {
-    let path = paths::runtime_dir().join(name);
-    std::fs::read(&path).map_err(|err| {
-        Error::msg(format!(
-            "找不到和程序放在一起的 {}: {err}",
-            path.display()
-        ))
-    })
-}
-
-fn models() -> Result<&'static Models> {
-    static MODELS: OnceLock<Models> = OnceLock::new();
-    if let Some(models) = MODELS.get() {
-        return Ok(models);
-    }
-    let charset_text = String::from_utf8(read_beside_exe("common.json")?)
-        .map_err(|err| Error::msg(format!("字表不是 UTF-8: {err}")))?;
-    let charset: Charset = charset_text
-        .parse()
-        .map_err(|err| Error::msg(format!("字表无法解析: {err}")))?;
-    let ocr_bytes: &'static [u8] = Box::leak(read_beside_exe("common.onnx")?.into_boxed_slice());
-    let det_bytes: &'static [u8] = Box::leak(read_beside_exe("common_det.onnx")?.into_boxed_slice());
-    let ocr = Ddddocr::new(ocr_bytes, charset)
-        .map_err(|err| Error::msg(format!("识别模型无法加载: {err}")))?;
-    let det = Ddddocr::new_model(det_bytes)
-        .map_err(|err| Error::msg(format!("检测模型无法加载: {err}")))?;
-    Ok(MODELS.get_or_init(|| Models { ocr, det }))
-}
-
-fn locate_points(image: &[u8], words: &[String]) -> Result<Vec<Point>> {
-    let models = models()?;
+async fn locate_points(image: &[u8], words: &[String]) -> Result<Vec<Point>> {
+    let backend = config_backend()?;
+    logbuf::line(format!("识别后端 {} {}", backend.name, backend.url));
     let img = image::load_from_memory(image).map_err(|err| Error::msg(format!("验证码图片无法打开: {err}")))?;
     let (width, height) = img.dimensions();
     if width == 0 || height == 0 {
         return Err(Error::msg("验证码图片是空的"));
     }
-    let mut boxes = models
-        .det
-        .detection(image)
-        .map_err(|err| Error::msg(format!("文字检测失败: {err}")))?;
-    boxes.retain(|bbox| area(*bbox) >= 16 && bbox.x2 > bbox.x1 && bbox.y2 > bbox.y1);
-    boxes.sort_by_key(|bbox| std::cmp::Reverse(area(*bbox)));
+    let mut boxes = ocr::detect(&backend, image).await?;
+    boxes.retain(|bbox| area(bbox) >= 16 && bbox.x2 > bbox.x1 && bbox.y2 > bbox.y1);
+    boxes.sort_by_key(|bbox| std::cmp::Reverse(area(bbox)));
     if boxes.len() > 12 {
         boxes.truncate(12);
     }
     if boxes.is_empty() {
         return Err(Error::msg("图上没有检出文字"));
     }
+    let charset = target_charset(words);
     let mut hits = Vec::with_capacity(boxes.len());
     for bbox in &boxes {
-        let png = crop_png(&img, *bbox, width, height)?;
-        let text = models
-            .ocr
-            .classification(&png)
-            .map_err(|err| Error::msg(format!("文字识别失败: {err}")))?;
-        let prob = models
-            .ocr
-            .classification_probability(&png)
-            .map_err(|err| Error::msg(format!("文字识别失败: {err}")))?;
+        let png = crop_png(&img, bbox, width, height)?;
+        let text = ocr::recognize(&backend, &png, &charset).await?;
         hits.push(Hit {
             text,
-            prob,
-            point: to_point(*bbox, width, height),
+            point: to_point(bbox, width, height),
         });
     }
     let mut pairs = Vec::new();
@@ -479,7 +434,23 @@ fn locate_points(image: &[u8], words: &[String]) -> Result<Vec<Point>> {
     Ok(points)
 }
 
-fn crop_png(img: &DynamicImage, bbox: BBox, width: u32, height: u32) -> Result<Vec<u8>> {
+fn config_backend() -> Result<crate::config::OcrBackend> {
+    crate::config::load_and_apply()?.active()
+}
+
+fn target_charset(words: &[String]) -> String {
+    let mut out = String::new();
+    for word in words {
+        for ch in word.chars() {
+            if !out.contains(ch) {
+                out.push(ch);
+            }
+        }
+    }
+    out
+}
+
+fn crop_png(img: &DynamicImage, bbox: &BBox, width: u32, height: u32) -> Result<Vec<u8>> {
     let pad = 3u32;
     let x1 = bbox.x1.saturating_sub(pad);
     let y1 = bbox.y1.saturating_sub(pad);
@@ -496,7 +467,7 @@ fn crop_png(img: &DynamicImage, bbox: BBox, width: u32, height: u32) -> Result<V
     Ok(buf.into_inner())
 }
 
-fn to_point(bbox: BBox, width: u32, height: u32) -> Point {
+fn to_point(bbox: &BBox, width: u32, height: u32) -> Point {
     let cx = (f64::from(bbox.x1) + f64::from(bbox.x2)) / 2.0;
     let cy = (f64::from(bbox.y1) + f64::from(bbox.y2)) / 2.0;
     let x = (310.0 * cx / f64::from(width)).round() as i32;
@@ -507,31 +478,18 @@ fn to_point(bbox: BBox, width: u32, height: u32) -> Point {
     }
 }
 
-fn area(bbox: BBox) -> u32 {
+fn area(bbox: &BBox) -> u32 {
     bbox.x2.saturating_sub(bbox.x1).saturating_add(1) * bbox.y2.saturating_sub(bbox.y1).saturating_add(1)
 }
 
 fn word_score(hit: &Hit, word: &str) -> f32 {
-    let mut score = char_score(&hit.prob, word);
     if hit.text == word {
-        score += 1.0;
+        1.0
     } else if word.chars().count() == 1 && hit.text.contains(word) {
-        score += 0.5;
+        0.5
+    } else {
+        0.0
     }
-    score
-}
-
-fn char_score(prob: &CharacterProbability, word: &str) -> f32 {
-    let Some(idx) = prob.charset.iter().position(|item| item == word) else {
-        return 0.0;
-    };
-    let mut best = 0.0f32;
-    for step in &prob.probability {
-        if idx < step.len() && step[idx] > best {
-            best = step[idx];
-        }
-    }
-    best
 }
 
 fn encrypt_point(plain: &str, key: &str) -> Result<String> {

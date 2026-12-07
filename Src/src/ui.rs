@@ -14,7 +14,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use smol::Timer;
 
-use crate::config::{self, Config};
+use crate::config;
 use crate::lane::{self, LaneView};
 use crate::logbuf;
 use crate::store::{self, Db, FailItem, JournalRow, QueueItem, QueueKind, Totals, YearStat};
@@ -55,24 +55,32 @@ pub struct AppView {
     year_input: Entity<InputState>,
     token_input: Entity<InputState>,
     pg_input: Entity<InputState>,
+    ocr_name_input: Entity<InputState>,
+    ocr_url_input: Entity<InputState>,
     snap: Snap,
 }
 
 impl AppView {
     fn new(db: Db, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let config = config::load_and_apply().unwrap_or(Config {
-            mineru_token: String::new(),
-            pg_url: String::new(),
-        });
+        let config = config::load_and_apply().unwrap_or_default();
+        let backend = config.active().unwrap_or_default();
         let url_input = cx.new(|cx| InputState::new(window, cx).placeholder("https://navi.cnki.net/knavi/detail?p=..."));
         let year_input = cx.new(|cx| InputState::new(window, cx).placeholder("2024 或 2018-2024"));
         let token_input = cx.new(|cx| InputState::new(window, cx).placeholder("MinerU Token").masked(true));
         let pg_input = cx.new(|cx| InputState::new(window, cx).placeholder("postgres://cnki:123456@localhost/cnki"));
+        let ocr_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("ddddocr"));
+        let ocr_url_input = cx.new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:8000"));
         token_input.update(cx, |state, cx| {
             state.set_value(config.mineru_token.clone(), window, cx);
         });
         pg_input.update(cx, |state, cx| {
             state.set_value(config.pg_url.clone(), window, cx);
+        });
+        ocr_name_input.update(cx, |state, cx| {
+            state.set_value(backend.name.clone(), window, cx);
+        });
+        ocr_url_input.update(cx, |state, cx| {
+            state.set_value(backend.url.clone(), window, cx);
         });
         let mut view = Self {
             db,
@@ -83,6 +91,8 @@ impl AppView {
             year_input,
             token_input,
             pg_input,
+            ocr_name_input,
+            ocr_url_input,
             snap: empty_snap(),
         };
         view.reload();
@@ -374,20 +384,31 @@ impl AppView {
             .child(Input::new(&self.token_input).mask_toggle())
             .child("PostgreSQL")
             .child(Input::new(&self.pg_input))
+            .child(section_title("识别"))
+            .child("后端名称")
+            .child(Input::new(&self.ocr_name_input))
+            .child("服务地址")
+            .child(Input::new(&self.ocr_url_input))
+            .child("协议是 ddddocr 的 HTTP 接口: /ocr, /det, /status. 多个后端写在 ocr_backends, 这里改的是当前使用的那一个.")
             .child(
                 Button::new("save-config")
                     .label("保存")
                     .primary()
                     .on_click(cx.listener(|this, _, window, cx| {
-                        let config = Config {
-                            mineru_token: this.token_input.read(cx).value().to_string(),
-                            pg_url: this.pg_input.read(cx).value().to_string(),
+                        let mut config = config::load_and_apply().unwrap_or_default();
+                        config.mineru_token = this.token_input.read(cx).value().to_string();
+                        config.pg_url = this.pg_input.read(cx).value().to_string();
+                        let name = this.ocr_name_input.read(cx).value().to_string();
+                        let url = this.ocr_url_input.read(cx).value().to_string();
+                        let saved = match config.set_active(&name, &url) {
+                            Ok(()) => config::write(&config),
+                            Err(err) => Err(err),
                         };
-                        match config::write(&config) {
+                        match saved {
                             Ok(()) => {
                                 config::apply(&config);
                                 this.notice = format!("已写入 {}", config::path().display());
-                                logbuf::line("已保存 config.json");
+                                logbuf::line(format!("已保存 config.json, 识别后端 {name}"));
                             }
                             Err(err) => this.notice = err.to_string(),
                         }
@@ -397,7 +418,7 @@ impl AppView {
             )
             .child(format!("文件 {}", config::path().display()))
             .when(!self.notice.is_empty(), |this| this.child(self.notice.clone()))
-            .child("程序启动时读取运行目录里的 config.json. Token 会在下一次转换时使用, 数据库地址在下次连接时使用.")
+            .child("程序启动时读取运行目录里的 config.json. Token 在下一次转换时使用, 数据库地址在下次连接时使用, 点选验证每次都读当前识别后端.")
             .into_any_element()
     }
 }
