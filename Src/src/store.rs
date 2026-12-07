@@ -107,6 +107,7 @@ pub fn open() -> Result<Db> {
     let conn = Connection::open(paths::meta_db())?;
     conn.busy_timeout(std::time::Duration::from_secs(20))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
     conn.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS app (
@@ -144,12 +145,17 @@ fn ensure_hidden(conn: &Connection) -> Result<()> {
 }
 
 pub fn recover(db: &Db) -> Result<()> {
-    with(db, |conn| {
+    let resumed = with(db, |conn| {
+        let mut resumed = 0usize;
         for name in paper_tables(conn)? {
-            conn.execute(&format!("UPDATE {name} SET busy = 0 WHERE busy != 0"), [])?;
+            resumed += conn.execute(&format!("UPDATE {name} SET busy = 0 WHERE busy != 0"), [])?;
         }
-        Ok(())
-    })
+        Ok(resumed)
+    })?;
+    if resumed > 0 {
+        crate::logbuf::line(format!("崩溃恢复, 放回 {resumed} 个中断任务"));
+    }
+    Ok(())
 }
 
 pub fn is_paused(db: &Db) -> Result<bool> {
@@ -524,6 +530,52 @@ pub fn fail(db: &Db, pykm: &str, paper_id: &str, error: &str) -> Result<()> {
             &format!("UPDATE {table} SET busy = 0, error = ?2 WHERE paper_id = ?1"),
             params![paper_id, error],
         )?;
+        Ok(())
+    })
+}
+
+pub fn jobs_with_sync(db: &Db, sync: &str) -> Result<Vec<PaperJob>> {
+    with(db, |conn| {
+        let mut out = Vec::new();
+        for (pykm, name) in journal_keys(conn)? {
+            let table = table_name(&pykm)?;
+            if !table_exists(conn, &table)? {
+                continue;
+            }
+            let mut stmt = conn.prepare(&format!(
+                "SELECT paper_id, year, issue, title, href, dbcode, sync FROM {table} WHERE sync = ?1"
+            ))?;
+            let rows = stmt.query_map(params![sync], |row| {
+                Ok(PaperJob {
+                    pykm: pykm.clone(),
+                    name: name.clone(),
+                    paper_id: row.get(0)?,
+                    year: row.get(1)?,
+                    issue: row.get(2)?,
+                    title: row.get(3)?,
+                    href: row.get(4)?,
+                    dbcode: row.get(5)?,
+                    sync: row.get(6)?,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    })
+}
+
+pub fn set_sync(db: &Db, pykm: &str, paper_id: &str, sync: &str) -> Result<()> {
+    let table = table_name(pykm)?;
+    with(db, |conn| {
+        let changed = conn.execute(
+            &format!("UPDATE {table} SET sync = ?1, error = '', busy = 0 WHERE paper_id = ?2"),
+            params![sync, paper_id],
+        )?;
+        if changed == 0 {
+            return Err(Error::msg(format!("没有这篇记录 {paper_id}")));
+        }
         Ok(())
     })
 }

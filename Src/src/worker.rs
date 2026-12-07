@@ -31,6 +31,61 @@ pub fn bind_scan(tx: mpsc::UnboundedSender<ScanRequest>) {
     let _ = SCAN_TX.set(tx);
 }
 
+pub async fn repair(db: &Db, pg: &mut crate::pg::Pg) -> Result<usize> {
+    let jobs = store::jobs_with_sync(db, SYNC_PG)?;
+    let mut filled = 0usize;
+    for job in jobs {
+        if pg.has_markdown(&job.pykm, &job.paper_id).await? {
+            continue;
+        }
+        let dir = paths::paper_dir(&job.pykm, job.year, &job.paper_id)?;
+        let snap = crate::pg::load_snapshot(&job.pykm, job.year, &job.paper_id)?;
+        let pdf_path = dir.join("paper.pdf");
+        let pdf_ok = is_pdf_file(&pdf_path);
+        let md_path = dir.join("paper.md");
+        let markdown = std::fs::read_to_string(&md_path).unwrap_or_default();
+        let text = mineru::plain_markdown(&markdown);
+        let md_ok = !text.trim().is_empty();
+        if let Some(info) = &snap {
+            pg.save_metadata(&job.pykm, &job.name, info).await?;
+        }
+        if pdf_ok {
+            let (sha, bytes) = file_sha256(&pdf_path)?;
+            let rel = paths::rel_to_runtime(&pdf_path);
+            let dbcode = if job.dbcode.is_empty() { "CJFQ" } else { job.dbcode.as_str() };
+            pg.save_pdf(&job.pykm, &job.name, dbcode, &job.paper_id, &job.title, &rel, &sha, bytes)
+                .await?;
+        }
+        if md_ok {
+            let headings = markdown_headings(&text);
+            let dbcode = if job.dbcode.is_empty() { "CJFQ".to_string() } else { job.dbcode.clone() };
+            pg.save_markdown(
+                &job.pykm,
+                &job.name,
+                &dbcode,
+                &job.paper_id,
+                &job.title,
+                &text,
+                &headings,
+            )
+            .await?;
+            filled += 1;
+            continue;
+        }
+        let next = if pdf_ok {
+            SYNC_PDF
+        } else if snap.is_some() {
+            SYNC_META
+        } else {
+            ""
+        };
+        store::set_sync(db, &job.pykm, &job.paper_id, next)?;
+        let label = if next.is_empty() { "目录" } else { next };
+        logbuf::line(format!("入库记录不完整, {} 改从 {label} 继续", job.paper_id));
+    }
+    Ok(filled)
+}
+
 pub fn request_scan(navi_url: String, years: (i32, i32)) {
     let Some(tx) = SCAN_TX.get() else {
         logbuf::line("扫描通道还没有就绪");
@@ -390,13 +445,18 @@ async fn meta_one(db: &Db, slot: &mut PgSlot, job: &PaperJob) -> Result<()> {
     if job.href.trim().is_empty() {
         return Err(Error::msg("没有详情链接"));
     }
-    session::check_login().await?;
-    let mut info = match crate::paper::paper_info(&job.href).await {
-        Err(Error::CookieExpired) => {
-            session::refresh().await?;
-            crate::paper::paper_info(&job.href).await?
+    let mut info = if let Some(saved) = crate::pg::load_snapshot(&job.pykm, job.year, &job.paper_id)? {
+        logbuf::line(format!("续跑题录 {} {}", job.paper_id, saved.title));
+        saved
+    } else {
+        session::check_login().await?;
+        match crate::paper::paper_info(&job.href).await {
+            Err(Error::CookieExpired) => {
+                session::refresh().await?;
+                crate::paper::paper_info(&job.href).await?
+            }
+            other => other?,
         }
-        other => other?,
     };
     if info.title.is_empty() {
         info.title = job.title.clone();
@@ -418,6 +478,7 @@ async fn meta_one(db: &Db, slot: &mut PgSlot, job: &PaperJob) -> Result<()> {
             job.dbcode.clone()
         };
     }
+    crate::pg::store_snapshot(&job.pykm, job.year, &job.paper_id, &info)?;
     slot.get().await?.save_metadata(&job.pykm, &job.name, &info).await?;
     store::complete(
         db,
@@ -464,7 +525,7 @@ async fn pdf_one(db: &Db, slot: &mut PgSlot, job: &PaperJob) -> Result<()> {
             }
             other => other?,
         };
-        std::fs::write(&pdf_path, &body)?;
+        crate::pg::write_atomic(&pdf_path, &body)?;
     }
     if !is_pdf_file(&pdf_path) {
         return Err(Error::msg("下载结果不是 PDF"));
@@ -474,7 +535,7 @@ async fn pdf_one(db: &Db, slot: &mut PgSlot, job: &PaperJob) -> Result<()> {
     let dbcode = if job.dbcode.is_empty() { "CJFQ" } else { job.dbcode.as_str() };
     slot.get()
         .await?
-        .save_pdf(&job.pykm, dbcode, &job.paper_id, &rel, &sha, bytes)
+        .save_pdf(&job.pykm, &job.name, dbcode, &job.paper_id, &job.title, &rel, &sha, bytes)
         .await?;
     store::complete(
         db,
@@ -504,27 +565,13 @@ async fn finish_text(db: &Db, slot: &mut PgSlot, job: &PaperJob) -> Result<()> {
     let raw = std::fs::read_to_string(&path)?;
     let text = mineru::plain_markdown(&raw);
     if text != raw {
-        std::fs::write(&path, &text)?;
+        crate::pg::write_atomic(&path, text.as_bytes())?;
     }
-    store::complete(
-        db,
-        &job.pykm,
-        &job.paper_id,
-        &Finish {
-            sync: SYNC_MD.to_string(),
-            error: String::new(),
-            title: None,
-            year: None,
-            issue: None,
-            dbcode: None,
-            href: None,
-        },
-    )?;
     let headings = markdown_headings(&text);
     let dbcode = if job.dbcode.is_empty() { "CJFQ".to_string() } else { job.dbcode.clone() };
     slot.get()
         .await?
-        .save_markdown(&job.pykm, &dbcode, &job.paper_id, &text, &headings)
+        .save_markdown(&job.pykm, &job.name, &dbcode, &job.paper_id, &job.title, &text, &headings)
         .await?;
     store::complete(
         db,
@@ -614,11 +661,30 @@ fn markdown_headings(markdown: &str) -> Vec<String> {
 }
 
 fn is_pdf_file(path: &Path) -> bool {
-    let Ok(mut file) = std::fs::File::open(path) else {
+    let Ok(file) = std::fs::File::open(path) else {
         return false;
     };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if meta.len() < 5 {
+        return false;
+    }
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = file;
     let mut head = [0u8; 5];
-    std::io::Read::read_exact(&mut file, &mut head).is_ok() && &head == b"%PDF-"
+    if file.read_exact(&mut head).is_err() || &head != b"%PDF-" {
+        return false;
+    }
+    let tail_at = meta.len().saturating_sub(4096);
+    if file.seek(SeekFrom::Start(tail_at)).is_err() {
+        return false;
+    }
+    let mut tail = Vec::new();
+    if file.read_to_end(&mut tail).is_err() {
+        return false;
+    }
+    tail.windows(5).any(|item| item == b"%%EOF")
 }
 
 fn file_sha256(path: &Path) -> Result<(String, i64)> {

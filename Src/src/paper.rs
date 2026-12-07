@@ -66,6 +66,10 @@ pub struct PaperInfo {
 }
 
 impl PaperInfo {
+    pub fn blank() -> Self {
+        Self::empty()
+    }
+
     fn empty() -> Self {
         Self {
             title: String::new(),

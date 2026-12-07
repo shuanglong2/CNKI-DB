@@ -34,9 +34,10 @@ fn main() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let _guard = runtime.enter();
     let db = store::open()?;
     store::recover(&db)?;
+    runtime.block_on(prepare_database(&db))?;
+    let _guard = runtime.enter();
     lane::init()?;
     for view in lane::snapshot() {
         logbuf::line(format!("通道 {} {} {}", view.pool, view.index, view.finger));
@@ -62,6 +63,24 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+async fn prepare_database(db: &store::Db) -> Result<String> {
+    let url = std::env::var("CNKI_PG_URL").unwrap_or_default();
+    let url = url.trim();
+    if url.is_empty() {
+        return Err(Error::msg("没有 CNKI_PG_URL"));
+    }
+    let mut pg = pg::Pg::connect(url).await?;
+    let rebuilt = pg.install().await?;
+    let filled = worker::repair(db, &mut pg).await?;
+    if rebuilt {
+        logbuf::line(format!("新库已建好, 从本地写回 {filled} 篇"));
+        println!("rebuilt {filled}");
+    } else if filled > 0 {
+        logbuf::line(format!("补写了 {filled} 篇缺失的入库记录"));
+    }
+    pg.ping().await
+}
+
 async fn check() -> Result<()> {
     let root = paths::runtime_dir();
     let backend = config::load_and_apply()?.active()?;
@@ -71,12 +90,7 @@ async fn check() -> Result<()> {
     let db = store::open()?;
     store::recover(&db)?;
     println!("sqlite {}", paths::meta_db().display());
-    let url = std::env::var("CNKI_PG_URL").unwrap_or_default();
-    if url.trim().is_empty() {
-        return Err(Error::msg("没有 CNKI_PG_URL"));
-    }
-    let pg = pg::Pg::connect(url.trim()).await?;
-    let name = pg.ping().await?;
+    let name = prepare_database(&db).await?;
     println!("postgres {name}");
     println!("tmp {}", paths::tmp_dir()?.display());
     println!("data {}", paths::data_dir()?.display());
