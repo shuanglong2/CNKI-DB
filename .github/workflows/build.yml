@@ -71,6 +71,7 @@ jobs:
       - name: drop stale actions caches
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           python3 - << 'PY'
           import json, subprocess
