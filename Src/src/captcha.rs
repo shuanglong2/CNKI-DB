@@ -435,7 +435,7 @@ async fn locate_points(image: &[u8], words: &[String]) -> Result<Vec<Point>> {
 }
 
 fn config_backend() -> Result<crate::config::OcrBackend> {
-    crate::config::load_and_apply()?.active()
+    crate::config::load()?.active()
 }
 
 fn target_charset(words: &[String]) -> String {

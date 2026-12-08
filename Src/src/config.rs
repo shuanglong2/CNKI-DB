@@ -130,24 +130,18 @@ pub fn path() -> std::path::PathBuf {
     paths::runtime_dir().join("config.json")
 }
 
-pub fn load_and_apply() -> Result<Config> {
+pub fn load() -> Result<Config> {
     let path = path();
     let mut config = if path.is_file() {
         let text = std::fs::read_to_string(&path)?;
         serde_json::from_str(&text).map_err(|err| Error::msg(format!("config.json 无法解析: {err}")))?
     } else {
-        let mut config = Config {
-            mineru_token: std::env::var("MINERU_TOKEN").unwrap_or_default(),
-            pg_url: std::env::var("CNKI_PG_URL").unwrap_or_default(),
-            ocr: String::new(),
-            ocr_backends: Vec::new(),
-        };
+        let mut config = Config::default();
         config.ensure_defaults();
         write(&config)?;
         config
     };
     config.ensure_defaults();
-    apply(&config);
     Ok(config)
 }
 
@@ -157,7 +151,3 @@ pub fn write(config: &Config) -> Result<()> {
     Ok(())
 }
 
-pub fn apply(config: &Config) {
-    std::env::set_var("MINERU_TOKEN", config.mineru_token.trim());
-    std::env::set_var("CNKI_PG_URL", config.pg_url.trim());
-}

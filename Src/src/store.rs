@@ -41,6 +41,7 @@ pub struct AddOutcome {
     pub name: String,
 }
 
+#[derive(Clone)]
 pub struct Totals {
     pub papers: i64,
     pub waiting_meta: i64,

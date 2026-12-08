@@ -371,13 +371,16 @@ async fn step_mineru(db: &Db, slot: &mut PgSlot, token_logged: &mut bool) -> Res
         }
         return Ok(true);
     }
-    if std::env::var("MINERU_TOKEN").unwrap_or_default().trim().is_empty() {
+    if crate::config::load()
+        .map(|config| config.mineru_token.trim().is_empty())
+        .unwrap_or(true)
+    {
         crate::lane::set_batch(String::new());
         for job in &waiting {
             store::release(db, &job.pykm, &job.paper_id)?;
         }
         if !*token_logged {
-            logbuf::line("没有 MINERU_TOKEN, Markdown 队列暂停");
+            logbuf::line("config.json 里没有 mineru_token, Markdown 队列暂停");
             *token_logged = true;
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -645,7 +648,7 @@ fn finish_nopdf(db: &Db, job: &PaperJob, error: &str) -> Result<()> {
 
 fn hold_back(err: &Error) -> bool {
     let text = err.to_string().to_ascii_lowercase();
-    text.contains("postgres") || text.contains("connection") || text.contains("cnki_pg_url")
+    text.contains("postgres") || text.contains("connection") || text.contains("pg_url")
 }
 
 fn markdown_headings(markdown: &str) -> Vec<String> {
@@ -703,10 +706,9 @@ struct PgSlot {
 impl PgSlot {
     async fn get(&mut self) -> Result<&mut Pg> {
         if self.client.is_none() {
-            let url = std::env::var("CNKI_PG_URL").unwrap_or_default();
-            let url = url.trim();
+            let url = crate::config::load()?.pg_url.trim().to_string();
             if url.is_empty() {
-                return Err(Error::msg("没有 CNKI_PG_URL"));
+                return Err(Error::msg("config.json 里没有 pg_url"));
             }
             self.client = Some(Pg::connect(url).await?);
         }

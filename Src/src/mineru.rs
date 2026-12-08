@@ -100,12 +100,9 @@ pub async fn to_markdown(
 }
 
 fn token() -> Result<String> {
-    let value = std::env::var("MINERU_TOKEN").unwrap_or_default();
-    let value = value.trim().to_string();
+    let value = crate::config::load()?.mineru_token.trim().to_string();
     if value.is_empty() {
-        return Err(Error::msg(
-            "没有 MINERU_TOKEN",
-        ));
+        return Err(Error::msg("config.json 里没有 mineru_token"));
     }
     Ok(value)
 }

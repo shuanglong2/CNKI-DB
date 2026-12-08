@@ -8,6 +8,7 @@ mod jar;
 mod lane;
 mod logbuf;
 mod meta;
+mod metrics;
 mod mineru;
 mod ocr;
 mod paper;
@@ -25,7 +26,7 @@ use std::path::Path;
 use crate::error::{Error, Result};
 
 fn main() -> Result<()> {
-    config::load_and_apply()?;
+    config::load()?;
     if std::env::args().any(|arg| arg == "--check") {
         return tokio::runtime::Runtime::new()?.block_on(check());
     }
@@ -64,10 +65,9 @@ fn main() -> Result<()> {
 }
 
 async fn prepare_database(db: &store::Db) -> Result<String> {
-    let url = std::env::var("CNKI_PG_URL").unwrap_or_default();
-    let url = url.trim();
+    let url = config::load()?.pg_url.trim().to_string();
     if url.is_empty() {
-        return Err(Error::msg("没有 CNKI_PG_URL"));
+        return Err(Error::msg("config.json 里没有 pg_url"));
     }
     let mut pg = pg::Pg::connect(url).await?;
     let rebuilt = pg.install().await?;
@@ -83,7 +83,7 @@ async fn prepare_database(db: &store::Db) -> Result<String> {
 
 async fn check() -> Result<()> {
     let root = paths::runtime_dir();
-    let backend = config::load_and_apply()?.active()?;
+    let backend = config::load()?.active()?;
     println!("ocr {} {} {}", backend.name, backend.protocol, backend.url);
     let features = ocr::status(&backend).await?;
     println!("ocr features {}", features.join(","));
