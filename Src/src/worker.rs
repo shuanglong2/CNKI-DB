@@ -710,7 +710,7 @@ impl PgSlot {
             if url.is_empty() {
                 return Err(Error::msg("config.json 里没有 pg_url"));
             }
-            self.client = Some(Pg::connect(url).await?);
+            self.client = Some(Pg::connect(&url).await?);
         }
         Ok(self.client.as_mut().unwrap())
     }

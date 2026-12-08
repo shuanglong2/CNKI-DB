@@ -69,7 +69,7 @@ async fn prepare_database(db: &store::Db) -> Result<String> {
     if url.is_empty() {
         return Err(Error::msg("config.json 里没有 pg_url"));
     }
-    let mut pg = pg::Pg::connect(url).await?;
+    let mut pg = pg::Pg::connect(&url).await?;
     let rebuilt = pg.install().await?;
     let filled = worker::repair(db, &mut pg).await?;
     if rebuilt {

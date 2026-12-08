@@ -787,7 +787,7 @@ fn section_title(text: &str) -> AnyElement {
 }
 
 fn muted(text: &str) -> AnyElement {
-    div().text_sm().text_color(rgb(0x6272a4).into()).child(text.to_string()).into_any_element()
+    div().text_sm().text_color(rgb(0x6272a4)).child(text.to_string()).into_any_element()
 }
 
 fn journal_name(row: &JournalRow) -> String {
