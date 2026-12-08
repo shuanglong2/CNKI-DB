@@ -22,7 +22,7 @@ pub enum Stage {
 
 pub struct ScanRequest {
     pub navi_url: String,
-    pub years: (i32, i32),
+    pub years: Option<(i32, i32)>,
 }
 
 static SCAN_TX: std::sync::OnceLock<mpsc::UnboundedSender<ScanRequest>> = std::sync::OnceLock::new();
@@ -87,11 +87,22 @@ pub async fn repair(db: &Db, pg: &mut crate::pg::Pg) -> Result<usize> {
 }
 
 pub fn request_scan(navi_url: String, years: (i32, i32)) {
+    send_scan(ScanRequest {
+        navi_url,
+        years: Some(years),
+    });
+}
+
+pub fn request_preview(navi_url: String) {
+    send_scan(ScanRequest { navi_url, years: None });
+}
+
+fn send_scan(req: ScanRequest) {
     let Some(tx) = SCAN_TX.get() else {
         logbuf::line("扫描通道还没有就绪");
         return;
     };
-    if tx.send(ScanRequest { navi_url, years }).is_err() {
+    if tx.send(req).is_err() {
         logbuf::line("扫描任务没有送出");
     }
 }
@@ -138,8 +149,32 @@ pub async fn run_stage(db: Db, stage: Stage) {
     }
 }
 
+async fn preview_one(db: &Db, navi_url: &str) -> Result<()> {
+    logbuf::line("正在解析期刊");
+    let parsed = match crate::catalog::preview(navi_url).await {
+        Ok(found) => found,
+        Err(err) => {
+            let _ = store::set_note(db, navi_url, &err.to_string());
+            return Err(err);
+        }
+    };
+    if let Err(err) = store::bind_journal(db, navi_url, &parsed.pykm, &parsed.name) {
+        let _ = store::set_note(db, navi_url, &err.to_string());
+        return Err(err);
+    }
+    store::remember_years(db, navi_url, &parsed.years)?;
+    store::set_note(db, navi_url, "")?;
+    logbuf::line(format!(
+        "已解析 {} {}, {} 个年份",
+        parsed.name, parsed.pykm, parsed.years.len()
+    ));
+    Ok(())
+}
+
 async fn scan_one(db: &Db, req: &ScanRequest) -> Result<()> {
-    let (from_year, to_year) = req.years;
+    let Some((from_year, to_year)) = req.years else {
+        return preview_one(db, &req.navi_url).await;
+    };
     let span = if from_year == to_year {
         format!("{from_year}")
     } else {

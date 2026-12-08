@@ -25,6 +25,7 @@ pub struct JournalRow {
     pub stored: i64,
     pub failed: i64,
     pub years: Vec<YearStat>,
+    pub note: String,
 }
 
 #[derive(Clone)]
@@ -124,9 +125,15 @@ pub fn open() -> Result<Db> {
         CREATE UNIQUE INDEX IF NOT EXISTS journals_pykm
             ON journals(pykm) WHERE pykm IS NOT NULL AND pykm != '';
         INSERT INTO app (key, value) VALUES ('paused', '1') ON CONFLICT (key) DO NOTHING;
+        CREATE TABLE IF NOT EXISTS plan_years (
+            navi_url TEXT NOT NULL,
+            year INTEGER NOT NULL,
+            PRIMARY KEY (navi_url, year)
+        );
         ",
     )?;
     ensure_hidden(&conn)?;
+    ensure_note(&conn)?;
     Ok(Db(Arc::new(Mutex::new(conn))))
 }
 
@@ -142,6 +149,18 @@ fn ensure_hidden(conn: &Connection) -> Result<()> {
         "ALTER TABLE journals ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0",
         [],
     )?;
+    Ok(())
+}
+
+fn ensure_note(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(journals)")?;
+    let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for name in names {
+        if name? == "note" {
+            return Ok(());
+        }
+    }
+    conn.execute("ALTER TABLE journals ADD COLUMN note TEXT NOT NULL DEFAULT ''", [])?;
     Ok(())
 }
 
@@ -195,7 +214,7 @@ pub fn add_journal(db: &Db, navi_url: &str) -> Result<AddOutcome> {
             .optional()?;
         if let Some((hidden, name)) = existing {
             if hidden == 0 {
-                return Err(Error::msg("这个期刊链接已经在列表里"));
+                return Ok(AddOutcome { restored: false, name });
             }
             conn.execute(
                 "UPDATE journals SET hidden = 0, updated_at = ?1 WHERE navi_url = ?2",
@@ -227,7 +246,7 @@ pub fn delete_journal(db: &Db, navi_url: &str) -> Result<()> {
 pub fn journals(db: &Db) -> Result<Vec<JournalRow>> {
     with(db, |conn| {
         let mut stmt = conn.prepare(
-            "SELECT navi_url, coalesce(pykm, ''), name FROM journals
+            "SELECT navi_url, coalesce(pykm, ''), name, coalesce(note, '') FROM journals
              WHERE hidden = 0
              ORDER BY updated_at DESC, navi_url",
         )?;
@@ -236,6 +255,7 @@ pub fn journals(db: &Db) -> Result<Vec<JournalRow>> {
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
             ))
         })?;
         let mut listed = Vec::new();
@@ -244,9 +264,9 @@ pub fn journals(db: &Db) -> Result<Vec<JournalRow>> {
         }
         drop(stmt);
         let mut out = Vec::new();
-        for (navi_url, pykm, name) in listed {
+        for (navi_url, pykm, name, note) in listed {
             let (total, stored, failed) = counts(conn, &pykm)?;
-            let years = year_stats(conn, &pykm)?;
+            let years = listed_years(conn, &navi_url, &pykm)?;
             out.push(JournalRow {
                 navi_url,
                 pykm,
@@ -255,6 +275,7 @@ pub fn journals(db: &Db) -> Result<Vec<JournalRow>> {
                 stored,
                 failed,
                 years,
+                note,
             });
         }
         Ok(out)
@@ -399,6 +420,31 @@ pub fn latest_issues(db: &Db, navi_url: &str, from_year: i32, to_year: i32) -> R
             }
         }
         Ok(found)
+    })
+}
+
+pub fn remember_years(db: &Db, navi_url: &str, years: &[i32]) -> Result<()> {
+    with(db, |conn| {
+        for year in years {
+            if !(1900..=2100).contains(year) {
+                continue;
+            }
+            conn.execute(
+                "INSERT OR IGNORE INTO plan_years (navi_url, year) VALUES (?1, ?2)",
+                params![navi_url, year],
+            )?;
+        }
+        Ok(())
+    })
+}
+
+pub fn set_note(db: &Db, navi_url: &str, note: &str) -> Result<()> {
+    with(db, |conn| {
+        conn.execute(
+            "UPDATE journals SET note = ?1 WHERE navi_url = ?2",
+            params![note, navi_url],
+        )?;
+        Ok(())
     })
 }
 
@@ -688,6 +734,27 @@ fn counts(conn: &Connection, pykm: &str) -> Result<(i64, i64, i64)> {
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     Ok(row)
+}
+
+fn listed_years(conn: &Connection, navi_url: &str, pykm: &str) -> Result<Vec<YearStat>> {
+    let mut years = year_stats(conn, pykm)?;
+    let mut stmt = conn.prepare("SELECT year FROM plan_years WHERE navi_url = ?1")?;
+    let rows = stmt.query_map([navi_url], |row| row.get::<_, i32>(0))?;
+    for row in rows {
+        let year = row?;
+        if years.iter().any(|item| item.year == year) {
+            continue;
+        }
+        years.push(YearStat {
+            year,
+            papers: 0,
+            stored: 0,
+            nopdf: 0,
+            catalog: 0,
+        });
+    }
+    years.sort_by(|left, right| right.year.cmp(&left.year));
+    Ok(years)
 }
 
 fn year_stats(conn: &Connection, pykm: &str) -> Result<Vec<YearStat>> {

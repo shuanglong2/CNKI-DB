@@ -29,89 +29,29 @@ pub struct Catalog {
     pub papers: Vec<ListedPaper>,
 }
 
+pub struct Preview {
+    pub pykm: String,
+    pub name: String,
+    pub years: Vec<i32>,
+}
+
+pub async fn preview(navi_url: &str) -> Result<Preview> {
+    let (pykm, name, issues) = load_head(navi_url, None, None, 40).await?;
+    let mut years: Vec<i32> = issues.iter().map(|issue| issue.year).collect();
+    years.sort_unstable();
+    years.dedup();
+    years.reverse();
+    Ok(Preview { pykm, name, years })
+}
+
 pub async fn collect(
     navi_url: &str,
     from_year: Option<i32>,
     to_year: Option<i32>,
     known_issue: &HashMap<i32, String>,
 ) -> Result<Catalog> {
-    session::check_login().await?;
-    let first = navi_text(navi_url, navi_url, None).await?;
-    if page_missing(&first.body) {
-        return Err(Error::msg(format!("导航页不存在: {}", first.url)));
-    }
-    let (mut pykm, mut name) = identity(&first.body, &first.url)?;
-    let mut time = hidden_value(&first.body, "time");
-    let mut pcode = hidden_value(&first.body, "pCode");
-    let mut htmls = vec![first.body];
-    let detail = format!("https://navi.cnki.net/knavi/journals/{pykm}/detail");
-    if let Ok(page) = navi_text(&detail, navi_url, None).await {
-        if !page_missing(&page.body) {
-            if let Ok((code, found)) = identity(&page.body, &page.url) {
-                if pykm_from_input(&page.body).is_some() || (code != pykm && pykm_from_path(&page.url).is_some()) {
-                    pykm = code;
-                }
-                if !found.is_empty() {
-                    name = found;
-                }
-            }
-            if time.is_empty() {
-                time = hidden_value(&page.body, "time");
-            }
-            if pcode.is_empty() {
-                pcode = hidden_value(&page.body, "pCode");
-            }
-            htmls.push(page.body);
-        }
-    }
-    if pcode.is_empty() {
-        pcode = "CJFD,CCJD".to_string();
-    }
-    if name.is_empty() {
-        name = pykm.clone();
-    }
-    let mut issues = Vec::new();
-    for html in &htmls {
-        merge_issues(&mut issues, parse_issues(html));
-    }
     let page_limit = if from_year.is_some() || to_year.is_some() { 40 } else { 8 };
-    for page_idx in 0..page_limit {
-        if span_covered(&issues, from_year, to_year) {
-            break;
-        }
-        let form = format!("pIdx={page_idx}&time={}&isEpublish=0&pcode={}", enc(&time), enc(&pcode));
-        let url = format!("https://navi.cnki.net/knavi/journals/{pykm}/yearList");
-        let Ok(page) = navi_text(&url, navi_url, Some(&form)).await else {
-            break;
-        };
-        if page_missing(&page.body) {
-            htmls.push(page.body);
-            break;
-        }
-        let before = issues.len();
-        merge_issues(&mut issues, parse_issues(&page.body));
-        htmls.push(page.body);
-        if issues.len() == before {
-            break;
-        }
-    }
-    if issues.is_empty() {
-        if let Ok(dir) = paths::tmp_dir() {
-            if let Some(html) = htmls.first() {
-                let _ = std::fs::write(dir.join("navi-first.html"), html);
-            }
-            if let Some(html) = htmls.last() {
-                let _ = std::fs::write(dir.join("navi-last.html"), html);
-            }
-        }
-        if htmls.iter().any(|html| page_missing(html)) {
-            return Err(Error::msg(format!(
-                "{name} 的年期接口不存在 (pykm {pykm}, 需要带 time 的 yearList)"
-            )));
-        }
-        let marks: usize = htmls.iter().map(|html| html.matches("No.").count()).sum();
-        return Err(Error::msg(format!("{name} 没有解析到年期列表 (No. 出现 {marks} 次)")));
-    }
+    let (pykm, name, mut issues) = load_head(navi_url, from_year, to_year, page_limit).await?;
     issues.retain(|issue| {
         let in_span = from_year.is_none_or(|year| issue.year >= year)
             && to_year.is_none_or(|year| issue.year <= year);
@@ -160,6 +100,91 @@ pub async fn collect(
         }
     }
     Ok(Catalog { pykm, name, papers })
+}
+
+async fn load_head(
+    navi_url: &str,
+    from_year: Option<i32>,
+    to_year: Option<i32>,
+    page_limit: usize,
+) -> Result<(String, String, Vec<IssueRef>)> {
+    session::check_login().await?;
+    let first = navi_text(navi_url, navi_url, None).await?;
+    if page_missing(&first.body) {
+        return Err(Error::msg(format!("导航页不存在: {}", first.url)));
+    }
+    let (mut pykm, mut name) = identity(&first.body, &first.url)?;
+    let mut time = hidden_value(&first.body, "time");
+    let mut pcode = hidden_value(&first.body, "pCode");
+    let mut htmls = vec![first.body];
+    let detail = format!("https://navi.cnki.net/knavi/journals/{pykm}/detail");
+    if let Ok(page) = navi_text(&detail, navi_url, None).await {
+        if !page_missing(&page.body) {
+            if let Ok((code, found)) = identity(&page.body, &page.url) {
+                if pykm_from_input(&page.body).is_some() || (code != pykm && pykm_from_path(&page.url).is_some()) {
+                    pykm = code;
+                }
+                if !found.is_empty() {
+                    name = found;
+                }
+            }
+            if time.is_empty() {
+                time = hidden_value(&page.body, "time");
+            }
+            if pcode.is_empty() {
+                pcode = hidden_value(&page.body, "pCode");
+            }
+            htmls.push(page.body);
+        }
+    }
+    if pcode.is_empty() {
+        pcode = "CJFD,CCJD".to_string();
+    }
+    if name.is_empty() {
+        name = pykm.clone();
+    }
+    let mut issues = Vec::new();
+    for html in &htmls {
+        merge_issues(&mut issues, parse_issues(html));
+    }
+    for page_idx in 0..page_limit {
+        if span_covered(&issues, from_year, to_year) {
+            break;
+        }
+        let form = format!("pIdx={page_idx}&time={}&isEpublish=0&pcode={}", enc(&time), enc(&pcode));
+        let url = format!("https://navi.cnki.net/knavi/journals/{pykm}/yearList");
+        let Ok(page) = navi_text(&url, navi_url, Some(&form)).await else {
+            break;
+        };
+        if page_missing(&page.body) {
+            htmls.push(page.body);
+            break;
+        }
+        let before = issues.len();
+        merge_issues(&mut issues, parse_issues(&page.body));
+        htmls.push(page.body);
+        if issues.len() == before {
+            break;
+        }
+    }
+    if issues.is_empty() {
+        if let Ok(dir) = paths::tmp_dir() {
+            if let Some(html) = htmls.first() {
+                let _ = std::fs::write(dir.join("navi-first.html"), html);
+            }
+            if let Some(html) = htmls.last() {
+                let _ = std::fs::write(dir.join("navi-last.html"), html);
+            }
+        }
+        if htmls.iter().any(|html| page_missing(html)) {
+            return Err(Error::msg(format!(
+                "{name} 的年期接口不存在 (pykm {pykm}, 需要带 time 的 yearList)"
+            )));
+        }
+        let marks: usize = htmls.iter().map(|html| html.matches("No.").count()).sum();
+        return Err(Error::msg(format!("{name} 没有解析到年期列表 (No. 出现 {marks} 次)")));
+    }
+    Ok((pykm, name, issues))
 }
 
 async fn fetch_issue(pykm: &str, issue: &IssueRef, referer: &str) -> Result<Vec<ListedPaper>> {

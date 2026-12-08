@@ -309,20 +309,14 @@ impl AppView {
                             .primary()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let url = this.url_input.read(cx).value().to_string();
-                                match store::add_journal(&this.db, url.trim()) {
-                                    Ok(added) => {
-                                        this.selected = Some(url.trim().to_string());
+                                let url = url.trim().to_string();
+                                match store::add_journal(&this.db, &url) {
+                                    Ok(_) => {
+                                        let _ = store::set_note(&this.db, &url, "正在解析期刊信息");
+                                        this.selected = Some(url.clone());
                                         this.picked.clear();
-                                        this.notice = if added.restored {
-                                            let label = if added.name.is_empty() {
-                                                "这个期刊".to_string()
-                                            } else {
-                                                added.name
-                                            };
-                                            format!("已恢复 {label}, 已有目录会按增量继续")
-                                        } else {
-                                            "已添加期刊, 在右边选择年份".to_string()
-                                        };
+                                        worker::request_preview(url);
+                                        this.notice = "正在解析期刊信息".to_string();
                                         logbuf::line(this.notice.clone());
                                         this.reload();
                                     }
@@ -354,19 +348,19 @@ impl AppView {
                 .into_any_element();
         };
         let name = journal_name(&row);
-        let code = if row.pykm.is_empty() { "待扫描".to_string() } else { row.pykm.clone() };
+        let code = if row.pykm.is_empty() { "待解析".to_string() } else { row.pykm.clone() };
         let picked = self.picked.clone();
-        let known: Vec<i32> = row.years.iter().map(|year| year.year).collect();
-        let extra: Vec<i32> = picked.iter().copied().filter(|year| !known.contains(year)).collect();
-        let extra_chips = if extra.is_empty() {
-            None
+        let years = row.years.clone();
+        let note = row.note.clone();
+        let url = row.navi_url.clone();
+        let list = if years.is_empty() {
+            muted(if note.is_empty() {
+                "还没有年份. 解析完成后会出现在这里, 也可以手动添加"
+            } else {
+                "年份还在解析"
+            })
         } else {
-            Some(year_chip_row(extra, &picked, entity.clone(), cx))
-        };
-        let known_chips = if row.years.is_empty() {
-            muted("输入年份后添加为任务, 扫描完成后会显示在这里")
-        } else {
-            year_stat_row(row.years.clone(), &picked, entity, cx)
+            year_list(&url, &years, &picked, entity, cx)
         };
         let pane = v_flex()
             .flex_1()
@@ -403,7 +397,8 @@ impl AppView {
                     ),
             )
             .child(format!("{} 篇, 入库 {}, 失败 {}", row.total, row.stored, row.failed))
-            .child(muted("点下面的年份, 或输入 2024 / 2018-2024. 已有目录的年份只补新论文, 没有目录的年份会整年扫描."))
+            .when(!note.is_empty(), |this| this.child(muted(&note)))
+            .child(muted("点一行勾选, 再点取消. 扫描时已有目录的年份只补新论文."))
             .child(
                 h_flex()
                     .gap_2()
@@ -411,8 +406,13 @@ impl AppView {
                     .child(div().w(px(220.)).child(Input::new(&self.year_input)))
                     .child(
                         Button::new("pick-years")
-                            .label("加入选择")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .label("添加")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let Some(url) = this.selected.clone() else {
+                                    this.notice = "先在左边选中一本期刊".to_string();
+                                    cx.notify();
+                                    return;
+                                };
                                 let text = this.year_input.read(cx).value().to_string();
                                 let Some((from_year, to_year)) = parse_years(text.trim()) else {
                                     this.notice = "年份写成 2024 或 2018-2024".to_string();
@@ -420,23 +420,33 @@ impl AppView {
                                     return;
                                 };
                                 if to_year - from_year > 40 {
-                                    this.notice = "一次最多选择 40 年".to_string();
+                                    this.notice = "一次最多添加 40 年".to_string();
                                     cx.notify();
                                     return;
                                 }
-                                for year in from_year..=to_year {
-                                    if !this.picked.contains(&year) {
-                                        this.picked.push(year);
+                                let years: Vec<i32> = (from_year..=to_year).collect();
+                                if let Err(err) = store::remember_years(&this.db, &url, &years) {
+                                    this.notice = err.to_string();
+                                    cx.notify();
+                                    return;
+                                }
+                                for year in &years {
+                                    if !this.picked.contains(year) {
+                                        this.picked.push(*year);
                                     }
                                 }
                                 this.picked.sort_unstable();
-                                this.notice = format!("已选 {} 个年份", this.picked.len());
+                                this.year_input.update(cx, |state, cx| {
+                                    state.set_value(String::new(), window, cx);
+                                });
+                                this.notice = format!("已加入 {} 个年份", years.len());
+                                this.reload();
                                 cx.notify();
                             })),
                     )
                     .child(
                         Button::new("enqueue-years")
-                            .label("添加为任务")
+                            .label("扫描")
                             .primary()
                             .disabled(picked.is_empty())
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -446,7 +456,7 @@ impl AppView {
                                     return;
                                 };
                                 if this.picked.is_empty() {
-                                    this.notice = "先选择要同步的年份".to_string();
+                                    this.notice = "先勾选要扫描的年份".to_string();
                                     cx.notify();
                                     return;
                                 }
@@ -454,31 +464,14 @@ impl AppView {
                                 for year in &years {
                                     worker::request_scan(url.clone(), (*year, *year));
                                 }
-                                this.notice = format!("已添加 {} 个年份任务", years.len());
+                                this.notice = format!("开始扫描 {} 个年份, 已有目录的只补新论文", years.len());
                                 logbuf::line(this.notice.clone());
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("clear-years")
-                            .label("清空")
-                            .disabled(picked.is_empty())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.picked.clear();
-                                this.notice.clear();
                                 cx.notify();
                             })),
                     ),
             )
             .when(!self.notice.is_empty(), |this| this.child(self.notice.clone()));
-        let pane = if let Some(chips) = extra_chips {
-            pane.child(section_title("待扫描")).child(chips)
-        } else {
-            pane
-        };
-        pane.child(section_title(if row.years.is_empty() { "还没有目录" } else { "已有年份" }))
-            .child(known_chips)
-            .into_any_element()
+        pane.child(section_title("年份")).child(list).into_any_element()
     }
 
     fn queue_page(title: &str, pool: &str, lanes: &[LaneView], total: i64, items: &[QueueItem], cx: &App) -> AnyElement {
@@ -801,7 +794,11 @@ fn journal_name(row: &JournalRow) -> String {
 fn journal_card(index: usize, row: JournalRow, selected: bool, entity: Entity<AppView>, cx: &App) -> AnyElement {
     let url = row.navi_url.clone();
     let name = journal_name(&row);
-    let code = if row.pykm.is_empty() { "待扫描".to_string() } else { row.pykm.clone() };
+    let code = if row.pykm.is_empty() {
+        if row.note.is_empty() { "待解析".to_string() } else { "解析中".to_string() }
+    } else {
+        row.pykm.clone()
+    };
     let synced = row.years.iter().filter(|year| year_done(year)).count();
     let border = if selected { cx.theme().magenta } else { cx.theme().border };
     v_flex()
@@ -832,53 +829,49 @@ fn journal_card(index: usize, row: JournalRow, selected: bool, entity: Entity<Ap
         .into_any_element()
 }
 
-fn year_stat_row(years: Vec<YearStat>, picked: &[i32], entity: Entity<AppView>, cx: &App) -> AnyElement {
-    h_flex()
-        .gap_2()
-        .flex_wrap()
-        .children(years.into_iter().map(|year| {
-            let label = year_text(&year);
-            let tone = year_tone(&year, cx);
-            year_chip(year.year, label, tone, picked.contains(&year.year), entity.clone(), cx)
-        }))
-        .into_any_element()
+fn year_list(url: &str, years: &[YearStat], picked: &[i32], entity: Entity<AppView>, cx: &App) -> AnyElement {
+    let mut list = v_flex().gap_1();
+    for year in years {
+        list = list.child(year_row(url, year, picked.contains(&year.year), entity.clone(), cx));
+    }
+    list.into_any_element()
 }
 
-fn year_chip_row(years: Vec<i32>, picked: &[i32], entity: Entity<AppView>, cx: &App) -> AnyElement {
+fn year_row(url: &str, year: &YearStat, on: bool, entity: Entity<AppView>, cx: &App) -> AnyElement {
+    let year_no = year.year;
+    let mark = if on { "✓" } else { "○" };
+    let mark_color = if on { cx.theme().green } else { cx.theme().muted_foreground };
+    let border = if on { cx.theme().magenta } else { cx.theme().border };
     h_flex()
-        .gap_2()
-        .flex_wrap()
-        .children(years.into_iter().map(|year| {
-            year_chip(year, format!("{year} 待扫描"), cx.theme().cyan, picked.contains(&year), entity.clone(), cx)
-        }))
-        .into_any_element()
-}
-
-fn year_chip(year: i32, label: String, tone: Hsla, on: bool, entity: Entity<AppView>, cx: &App) -> AnyElement {
-    let border = if on { cx.theme().magenta } else { tone };
-    div()
-        .id(SharedString::from(format!("year-{year}")))
-        .px_2()
-        .py_1()
+        .id(year_id(url, year_no))
+        .w_full()
+        .items_center()
+        .gap_3()
+        .p_2()
         .rounded(cx.theme().radius)
         .border_1()
         .border_color(border)
-        .bg(if on { cx.theme().accent } else { cx.theme().background })
-        .text_color(tone)
-        .text_sm()
+        .bg(if on { cx.theme().accent } else { cx.theme().sidebar })
         .on_click(move |_, _, cx| {
             entity.update(cx, |this, cx| {
-                if let Some(index) = this.picked.iter().position(|item| *item == year) {
+                if let Some(index) = this.picked.iter().position(|item| *item == year_no) {
                     this.picked.remove(index);
                 } else {
-                    this.picked.push(year);
+                    this.picked.push(year_no);
                     this.picked.sort_unstable();
                 }
                 cx.notify();
             });
         })
-        .child(label)
+        .child(div().text_color(mark_color).child(mark))
+        .child(div().w(px(72.)).font_weight(FontWeight::BOLD).child(year_no.to_string()))
+        .child(div().flex_1().text_sm().text_color(year_tone(year, cx)).child(year_status(year)))
         .into_any_element()
+}
+
+fn year_id(url: &str, year: i32) -> SharedString {
+    let hash = url.bytes().fold(0u32, |acc, byte| acc.wrapping_mul(31).wrapping_add(byte as u32));
+    SharedString::from(format!("yr-{hash}-{year}"))
 }
 
 fn year_done(year: &YearStat) -> bool {
@@ -897,15 +890,17 @@ fn year_tone(year: &YearStat, cx: &App) -> Hsla {
     }
 }
 
-fn year_text(year: &YearStat) -> String {
-    if year.papers > 0 && year.stored == year.papers {
-        format!("{} 已同步", year.year)
-    } else if year.papers > 0 && year.nopdf == year.papers {
-        format!("{} 无PDF", year.year)
+fn year_status(year: &YearStat) -> String {
+    if year.papers == 0 {
+        "未扫描".to_string()
+    } else if year.stored == year.papers {
+        format!("已同步 {} 篇", year.papers)
+    } else if year.nopdf == year.papers {
+        format!("无 PDF {} 篇", year.papers)
     } else if year.catalog == year.papers {
-        format!("{} 未同步 {}", year.year, year.papers)
+        format!("未同步 {} 篇", year.papers)
     } else {
-        format!("{} {}/{}", year.year, year.stored, year.papers)
+        format!("入库 {}/{}", year.stored, year.papers)
     }
 }
 
