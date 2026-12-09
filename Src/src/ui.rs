@@ -28,13 +28,17 @@ enum Page {
     Home,
     Plan,
     Meta,
-    Download,
+    Pdf,
     Convert,
-    Advanced,
+    Index,
+    Settings,
 }
 
 struct Snap {
-    paused: bool,
+    pause_meta: bool,
+    pause_pdf: bool,
+    pause_convert: bool,
+    pause_index: bool,
     totals: Totals,
     journals: Vec<JournalRow>,
     meta: Vec<QueueItem>,
@@ -43,6 +47,9 @@ struct Snap {
     pdf_total: i64,
     convert: Vec<QueueItem>,
     convert_total: i64,
+    index: Vec<QueueItem>,
+    index_total: i64,
+    embed_ready: bool,
     lanes: Vec<LaneView>,
     batch: String,
     meter: Meter,
@@ -60,6 +67,13 @@ pub struct AppView {
     pg_input: Entity<InputState>,
     ocr_name_input: Entity<InputState>,
     ocr_url_input: Entity<InputState>,
+    data_input: Entity<InputState>,
+    embed_input: Entity<InputState>,
+    rerank_input: Entity<InputState>,
+    query_input: Entity<InputState>,
+    filter_pykm: Entity<InputState>,
+    filter_year: Entity<InputState>,
+    hits: Vec<String>,
     snap: Snap,
 }
 
@@ -73,6 +87,12 @@ impl AppView {
         let pg_input = cx.new(|cx| InputState::new(window, cx).placeholder("postgres://cnki:123456@localhost/cnki"));
         let ocr_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("ddddocr"));
         let ocr_url_input = cx.new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:8000"));
+        let data_input = cx.new(|cx| InputState::new(window, cx).placeholder(r"D:\Data\CNKI\Papers"));
+        let embed_input = cx.new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:8080"));
+        let rerank_input = cx.new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:8081"));
+        let query_input = cx.new(|cx| InputState::new(window, cx).placeholder("检索词"));
+        let filter_pykm = cx.new(|cx| InputState::new(window, cx).placeholder("期刊代码, 可空"));
+        let filter_year = cx.new(|cx| InputState::new(window, cx).placeholder("年份, 可空"));
         token_input.update(cx, |state, cx| {
             state.set_value(config.mineru_token.clone(), window, cx);
         });
@@ -84,6 +104,15 @@ impl AppView {
         });
         ocr_url_input.update(cx, |state, cx| {
             state.set_value(backend.url.clone(), window, cx);
+        });
+        data_input.update(cx, |state, cx| {
+            state.set_value(config.data_root.clone(), window, cx);
+        });
+        embed_input.update(cx, |state, cx| {
+            state.set_value(config.embed_url.clone(), window, cx);
+        });
+        rerank_input.update(cx, |state, cx| {
+            state.set_value(config.rerank_url.clone(), window, cx);
         });
         let mut view = Self {
             db,
@@ -97,6 +126,13 @@ impl AppView {
             pg_input,
             ocr_name_input,
             ocr_url_input,
+            data_input,
+            embed_input,
+            rerank_input,
+            query_input,
+            filter_pykm,
+            filter_year,
+            hits: Vec::new(),
             snap: empty_snap(),
         };
         view.reload();
@@ -120,7 +156,11 @@ impl AppView {
 
     fn reload(&mut self) {
         let db = &self.db;
-        self.snap.paused = store::is_paused(db).unwrap_or(true);
+        self.snap.pause_meta = store::stage_paused(db, store::Stage::Meta).unwrap_or(true);
+        self.snap.pause_pdf = store::stage_paused(db, store::Stage::Pdf).unwrap_or(true);
+        self.snap.pause_convert = store::stage_paused(db, store::Stage::Convert).unwrap_or(true);
+        self.snap.pause_index = store::stage_paused(db, store::Stage::Index).unwrap_or(true);
+        self.snap.embed_ready = config::load().map(|item| !item.embed_url.trim().is_empty()).unwrap_or(false);
         self.snap.totals = store::totals(db).unwrap_or_else(|_| empty_totals());
         self.snap.journals = store::journals(db).unwrap_or_default();
         if let Some(url) = &self.selected {
@@ -137,9 +177,13 @@ impl AppView {
             self.snap.pdf_total = total;
             self.snap.pdf = items;
         }
-        if let Ok((total, items)) = store::queue(db, QueueKind::Mineru) {
+        if let Ok((total, items)) = store::queue(db, QueueKind::Convert) {
             self.snap.convert_total = total;
             self.snap.convert = items;
+        }
+        if let Ok((total, items)) = store::queue(db, QueueKind::Index) {
+            self.snap.index_total = total;
+            self.snap.index = items;
         }
         self.snap.lanes = lane::snapshot();
         self.snap.batch = lane::batch();
@@ -152,9 +196,10 @@ impl AppView {
             item(Page::Home, self.page, entity.clone(), "主页", IconName::LayoutDashboard),
             item(Page::Plan, self.page, entity.clone(), "规划", IconName::Folder),
             item(Page::Meta, self.page, entity.clone(), "元数据", IconName::Inbox),
-            item(Page::Download, self.page, entity.clone(), "下载", IconName::HardDrive),
+            item(Page::Pdf, self.page, entity.clone(), "PDF", IconName::HardDrive),
             item(Page::Convert, self.page, entity.clone(), "转换", IconName::Cpu),
-            item(Page::Advanced, self.page, entity, "高级", IconName::Settings),
+            item(Page::Index, self.page, entity.clone(), "索引", IconName::GalleryVerticalEnd),
+            item(Page::Settings, self.page, entity, "设置", IconName::Settings),
         ])
     }
 
@@ -162,20 +207,11 @@ impl AppView {
         match self.page {
             Page::Home => self.home(cx),
             Page::Plan => self.plan(window, cx),
-            Page::Meta => {
-                let lanes = self.snap.lanes.clone();
-                let items = self.snap.meta.clone();
-                let total = self.snap.meta_total;
-                Self::queue_page("题录", "题录", &lanes, total, &items, cx)
-            }
-            Page::Download => {
-                let lanes = self.snap.lanes.clone();
-                let items = self.snap.pdf.clone();
-                let total = self.snap.pdf_total;
-                Self::queue_page("下载", "下载", &lanes, total, &items, cx)
-            }
+            Page::Meta => self.queue_page(store::Stage::Meta, "元数据", "题录", cx),
+            Page::Pdf => self.queue_page(store::Stage::Pdf, "PDF", "下载", cx),
             Page::Convert => self.convert_page(cx),
-            Page::Advanced => self.advanced(cx),
+            Page::Index => self.index_page(cx),
+            Page::Settings => self.settings(cx),
         }
     }
 
@@ -183,11 +219,10 @@ impl AppView {
         let totals = self.snap.totals.clone();
         let journals = self.snap.journals.len() as i64;
         let meter = self.snap.meter;
-        let paused = self.snap.paused;
         let pct = if totals.papers <= 0 {
             0.0
         } else {
-            (totals.stored as f32) * 100.0 / (totals.papers as f32)
+            (totals.index.done as f32) * 100.0 / (totals.papers as f32)
         };
         v_flex()
             .gap_4()
@@ -218,46 +253,19 @@ impl AppView {
                     .flex_wrap()
                     .child(stat("期刊", journals, cx))
                     .child(stat("论文", totals.papers, cx))
-                    .child(stat("题录队列", totals.waiting_meta, cx))
-                    .child(stat("下载队列", totals.waiting_pdf, cx))
-                    .child(stat("转换队列", totals.waiting_mineru, cx))
-                    .child(stat("入库", totals.stored, cx))
-                    .child(stat("失败", totals.failed, cx)),
+                    .child(stage_stat("元数据", totals.meta, cx))
+                    .child(stage_stat("PDF", totals.pdf, cx))
+                    .child(stage_stat("转换", totals.convert, cx))
+                    .child(stage_stat("索引", totals.index, cx)),
             )
             .child(
                 v_flex()
                     .gap_2()
                     .child(Progress::new("home-progress").value(pct))
-                    .child(format!("入库 {} / {}", totals.stored, totals.papers)),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("pause")
-                            .label(if paused { "开始同步" } else { "暂停" })
-                            .primary()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let next = !this.snap.paused;
-                                if store::set_paused(&this.db, next).is_ok() {
-                                    logbuf::line(if next { "同步已暂停" } else { "开始同步" });
-                                    this.reload();
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("retry-home")
-                            .label("重试失败")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if store::clear_errors(&this.db).is_ok() {
-                                    logbuf::line("失败任务已重新排队");
-                                    this.notice = "失败任务已重新排队".to_string();
-                                    this.reload();
-                                }
-                                cx.notify();
-                            })),
-                    ),
+                    .child(format!(
+                        "索引 {} / {}  ·  PDF 无原文 {}",
+                        totals.index.done, totals.papers, totals.pdf_none
+                    )),
             )
             .when(!self.notice.is_empty(), |this| this.child(self.notice.clone()))
             .into_any_element()
@@ -396,7 +404,7 @@ impl AppView {
                             })),
                     ),
             )
-            .child(format!("{} 篇, 入库 {}, 失败 {}", row.total, row.stored, row.failed))
+            .child(format!("{} 篇, 索引 {}, 失败 {}", row.total, row.stored, row.failed))
             .when(!note.is_empty(), |this| this.child(muted(&note)))
             .child(muted("点一行勾选, 再点取消. 扫描时已有目录的年份只补新论文."))
             .child(
@@ -474,8 +482,15 @@ impl AppView {
         pane.child(section_title("年份")).child(list).into_any_element()
     }
 
-    fn queue_page(title: &str, pool: &str, lanes: &[LaneView], total: i64, items: &[QueueItem], cx: &App) -> AnyElement {
-        let mine: Vec<&LaneView> = lanes.iter().filter(|lane| lane.pool == pool).collect();
+    fn queue_page(&mut self, stage: store::Stage, title: &str, pool: &str, cx: &mut Context<Self>) -> AnyElement {
+        let lanes = self.snap.lanes.clone();
+        let (items, total) = match stage {
+            store::Stage::Meta => (self.snap.meta.clone(), self.snap.meta_total),
+            store::Stage::Pdf => (self.snap.pdf.clone(), self.snap.pdf_total),
+            store::Stage::Convert => (self.snap.convert.clone(), self.snap.convert_total),
+            store::Stage::Index => (self.snap.index.clone(), self.snap.index_total),
+        };
+        let mine: Vec<LaneView> = lanes.into_iter().filter(|lane| lane.pool == pool).collect();
         let busy = mine.iter().filter(|lane| !lane.paper.is_empty()).count();
         v_flex()
             .gap_4()
@@ -486,11 +501,12 @@ impl AppView {
                     .child(section_title(title))
                     .child(muted(&format!("{busy} 路进行中, 共 {} 路", mine.len()))),
             )
+            .child(self.stage_actions(stage, cx))
             .child(
                 h_flex()
                     .gap_3()
                     .flex_wrap()
-                    .children(mine.iter().copied().map(|lane| lane_card(lane, cx))),
+                    .children(mine.iter().map(|lane| lane_card(lane, cx))),
             )
             .child(
                 h_flex()
@@ -499,21 +515,84 @@ impl AppView {
                     .child(section_title("队列"))
                     .child(muted(&format!("{total} 篇"))),
             )
-            .children(job_cards(items, cx))
+            .children(job_cards(&items, cx))
+            .when(!self.notice.is_empty(), |this| this.child(self.notice.clone()))
             .into_any_element()
     }
 
-    fn convert_page(&self, cx: &App) -> AnyElement {
+    fn stage_actions(&mut self, stage: store::Stage, cx: &mut Context<Self>) -> AnyElement {
+        let paused = match stage {
+            store::Stage::Meta => self.snap.pause_meta,
+            store::Stage::Pdf => self.snap.pause_pdf,
+            store::Stage::Convert => self.snap.pause_convert,
+            store::Stage::Index => self.snap.pause_index,
+        };
+        let key = stage.key();
+        h_flex()
+            .gap_2()
+            .child(
+                Button::new(SharedString::from(format!("enqueue-{key}")))
+                    .label("加入队列")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        match store::enqueue(&this.db, stage, None, &[]) {
+                            Ok(count) => {
+                                this.notice = format!("已加入 {count} 篇");
+                                logbuf::line(format!("{} 加入队列 {count} 篇", stage.label()));
+                            }
+                            Err(err) => this.notice = err.to_string(),
+                        }
+                        this.reload();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new(SharedString::from(format!("run-{key}")))
+                    .label(if paused { "开始" } else { "暂停" })
+                    .primary()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let next = !match stage {
+                            store::Stage::Meta => this.snap.pause_meta,
+                            store::Stage::Pdf => this.snap.pause_pdf,
+                            store::Stage::Convert => this.snap.pause_convert,
+                            store::Stage::Index => this.snap.pause_index,
+                        };
+                        if store::set_stage_paused(&this.db, stage, next).is_ok() {
+                            logbuf::line(if next {
+                                format!("{} 已暂停", stage.label())
+                            } else {
+                                format!("{} 开始", stage.label())
+                            });
+                            this.reload();
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new(SharedString::from(format!("retry-{key}")))
+                    .label("重试失败")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if store::retry_stage(&this.db, stage).is_ok() {
+                            this.notice = format!("{} 的失败任务已重新排队", stage.label());
+                            this.reload();
+                        }
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn convert_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let ready = self.snap.convert_total.min(50);
         let pct = (ready as f32) * 100.0 / 50.0;
         let batch = if self.snap.batch.is_empty() {
-            "空闲. 凑满 50 篇, 或没有正在下载的任务时, 一次上传".to_string()
+            "空闲. 一次最多上传 50 篇已排队的 PDF".to_string()
         } else {
             self.snap.batch.clone()
         };
         v_flex()
             .gap_4()
             .child(section_title("转换"))
+            .child(self.stage_actions(store::Stage::Convert, cx))
             .child(
                 v_flex()
                     .gap_2()
@@ -537,7 +616,77 @@ impl AppView {
             .into_any_element()
     }
 
-    fn advanced(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn index_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let items = self.snap.index.clone();
+        let total = self.snap.index_total;
+        let hits = self.hits.clone();
+        let note = if self.snap.embed_ready {
+            "嵌入和重排序走 config.json 里的 HTTP 地址, 协议是 TEI 的 /embed 和 /rerank.".to_string()
+        } else {
+            "config.json 里没有 embed_url, 索引阶段停着. 元数据, PDF 和转换不受影响.".to_string()
+        };
+        v_flex()
+            .gap_4()
+            .child(section_title("索引"))
+            .child(note)
+            .child(self.stage_actions(store::Stage::Index, cx))
+            .child(Input::new(&self.query_input))
+            .child(Input::new(&self.filter_pykm))
+            .child(Input::new(&self.filter_year))
+            .child(
+                Button::new("search")
+                    .label("检索")
+                    .primary()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let query = this.query_input.read(cx).value().to_string();
+                        let pykm = this.filter_pykm.read(cx).value().to_string();
+                        let year = this.filter_year.read(cx).value().to_string();
+                        this.notice = "正在检索".to_string();
+                        cx.notify();
+                        cx.spawn(async move |this, cx| {
+                            let result = tokio::spawn(crate::rag::ask(query, pykm, year)).await;
+                            let _ = this.update(cx, |this, cx| {
+                                match result {
+                                    Ok(Ok(lines)) => {
+                                        this.notice = format!("检索到 {} 段", lines.len());
+                                        this.hits = lines;
+                                    }
+                                    Ok(Err(err)) => {
+                                        this.notice = err.to_string();
+                                        this.hits.clear();
+                                    }
+                                    Err(err) => this.notice = format!("检索任务中断: {err}"),
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    })),
+            )
+            .children(hits.into_iter().enumerate().map(|(index, text)| {
+                div()
+                    .id(SharedString::from(format!("hit-{index}")))
+                    .p_3()
+                    .rounded(cx.theme().radius)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().sidebar)
+                    .child(text)
+                    .into_any_element()
+            }))
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(section_title("队列"))
+                    .child(muted(&format!("{total} 篇"))),
+            )
+            .children(job_cards(&items, cx))
+            .when(!self.notice.is_empty(), |this| this.child(self.notice.clone()))
+            .into_any_element()
+    }
+
+    fn settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
         v_flex()
             .gap_3()
             .w_full()
@@ -547,6 +696,13 @@ impl AppView {
             .child(Input::new(&self.token_input).mask_toggle())
             .child("PostgreSQL")
             .child(Input::new(&self.pg_input))
+            .child(section_title("数据"))
+            .child("论文目录")
+            .child(Input::new(&self.data_input))
+            .child("嵌入地址")
+            .child(Input::new(&self.embed_input))
+            .child("重排序地址")
+            .child(Input::new(&self.rerank_input))
             .child(section_title("识别"))
             .child("后端名称")
             .child(Input::new(&self.ocr_name_input))
@@ -561,6 +717,9 @@ impl AppView {
                         let mut config = config::load().unwrap_or_default();
                         config.mineru_token = this.token_input.read(cx).value().to_string();
                         config.pg_url = this.pg_input.read(cx).value().to_string();
+                        config.data_root = this.data_input.read(cx).value().to_string();
+                        config.embed_url = this.embed_input.read(cx).value().to_string();
+                        config.rerank_url = this.rerank_input.read(cx).value().to_string();
                         let name = this.ocr_name_input.read(cx).value().to_string();
                         let url = this.ocr_url_input.read(cx).value().to_string();
                         let saved = match config.set_active(&name, &url) {
@@ -587,7 +746,13 @@ impl AppView {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let paused = if self.snap.paused { "已暂停" } else { "进行中" };
+        let paused = format!(
+            "元数据 {}  PDF {}  转换 {}  索引 {}",
+            if self.snap.pause_meta { "停" } else { "跑" },
+            if self.snap.pause_pdf { "停" } else { "跑" },
+            if self.snap.pause_convert { "停" } else { "跑" },
+            if self.snap.pause_index { "停" } else { "跑" },
+        );
         v_flex().size_full().bg(cx.theme().background).text_color(cx.theme().foreground).child(
             TitleBar::new().child(
                 h_flex()
@@ -740,9 +905,10 @@ fn page_id(page: Page) -> &'static str {
         Page::Home => "page-home",
         Page::Plan => "page-plan",
         Page::Meta => "page-meta",
-        Page::Download => "page-download",
+        Page::Pdf => "page-pdf",
         Page::Convert => "page-convert",
-        Page::Advanced => "page-advanced",
+        Page::Index => "page-index",
+        Page::Settings => "page-settings",
     }
 }
 
@@ -824,7 +990,7 @@ fn journal_card(index: usize, row: JournalRow, selected: bool, entity: Entity<Ap
             div()
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
-                .child(format!("{code}  ·  {synced}/{} 年  ·  {}/{} 篇", row.years.len(), row.stored, row.total)),
+                .child(format!("{code}  ·  {synced}/{} 年已索引  ·  {}/{} 篇", row.years.len(), row.stored, row.total)),
         )
         .into_any_element()
 }
@@ -875,13 +1041,13 @@ fn year_id(url: &str, year: i32) -> SharedString {
 }
 
 fn year_done(year: &YearStat) -> bool {
-    year.papers > 0 && year.stored + year.nopdf == year.papers && year.stored > 0
+    year.papers > 0 && year.index_done == year.papers
 }
 
 fn year_tone(year: &YearStat, cx: &App) -> Hsla {
     if year_done(year) {
         cx.theme().green
-    } else if year.stored > 0 || year.nopdf > 0 {
+    } else if year.meta_done > 0 || year.pdf_done > 0 || year.convert_done > 0 || year.index_done > 0 {
         cx.theme().yellow
     } else if year.papers > 0 {
         cx.theme().cyan
@@ -893,14 +1059,11 @@ fn year_tone(year: &YearStat, cx: &App) -> Hsla {
 fn year_status(year: &YearStat) -> String {
     if year.papers == 0 {
         "未扫描".to_string()
-    } else if year.stored == year.papers {
-        format!("已同步 {} 篇", year.papers)
-    } else if year.nopdf == year.papers {
-        format!("无 PDF {} 篇", year.papers)
-    } else if year.catalog == year.papers {
-        format!("未同步 {} 篇", year.papers)
     } else {
-        format!("入库 {}/{}", year.stored, year.papers)
+        format!(
+            "元数据 {}/{} · PDF {} · 转换 {} · 索引 {}",
+            year.meta_done, year.papers, year.pdf_done, year.convert_done, year.index_done
+        )
     }
 }
 
@@ -979,7 +1142,7 @@ fn job_card(item: &QueueItem, cx: &App) -> AnyElement {
             div()
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
-                .child(format!("{} 年 {} 期  ·  {}", item.year, item.issue, item.sync)),
+                .child(format!("{} 年 {} 期  ·  {}", item.year, item.issue, item.state)),
         )
         .when(!item.error.is_empty(), |this| {
             this.child(div().text_sm().text_color(cx.theme().red).child(clip(&item.error, 80)))
@@ -1043,17 +1206,38 @@ fn rate(value: f64) -> String {
 fn empty_totals() -> Totals {
     Totals {
         papers: 0,
-        waiting_meta: 0,
-        waiting_pdf: 0,
-        waiting_mineru: 0,
-        stored: 0,
-        failed: 0,
+        meta: store::StageTotals::default(),
+        pdf: store::StageTotals::default(),
+        convert: store::StageTotals::default(),
+        index: store::StageTotals::default(),
+        pdf_none: 0,
     }
+}
+
+fn stage_stat(label: &'static str, stage: store::StageTotals, cx: &App) -> AnyElement {
+    stat_text(label, &format!("排 {}  完 {}  败 {}", stage.queued, stage.done, stage.failed), cx)
+}
+
+fn stat_text(label: &'static str, value: &str, cx: &App) -> AnyElement {
+    v_flex()
+        .w(px(168.))
+        .p_3()
+        .gap_1()
+        .rounded(cx.theme().radius)
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().sidebar)
+        .child(div().text_sm().text_color(cx.theme().muted_foreground).child(label))
+        .child(div().text_sm().child(value.to_string()))
+        .into_any_element()
 }
 
 fn empty_snap() -> Snap {
     Snap {
-        paused: true,
+        pause_meta: true,
+        pause_pdf: true,
+        pause_convert: true,
+        pause_index: true,
         totals: empty_totals(),
         journals: Vec::new(),
         meta: Vec::new(),
@@ -1062,6 +1246,9 @@ fn empty_snap() -> Snap {
         pdf_total: 0,
         convert: Vec::new(),
         convert_total: 0,
+        index: Vec::new(),
+        index_total: 0,
+        embed_ready: false,
         lanes: Vec::new(),
         batch: String::new(),
         meter: Meter {

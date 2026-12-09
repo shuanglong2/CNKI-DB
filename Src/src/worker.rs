@@ -1,7 +1,6 @@
 use std::path::Path;
 use std::time::Duration;
 
-use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use crate::download;
@@ -11,14 +10,7 @@ use crate::mineru::{self, ConvertJob};
 use crate::paths::{self, TaskDir};
 use crate::pg::Pg;
 use crate::session;
-use crate::store::{self, Db, Finish, PaperJob, SYNC_MD, SYNC_META, SYNC_NOPDF, SYNC_PDF, SYNC_PG};
-
-#[derive(Clone, Copy)]
-pub enum Stage {
-    Meta,
-    Pdf,
-    Mineru,
-}
+use crate::store::{self, Db, Finish, PaperJob, Stage, ST_DONE, ST_NOPDF};
 
 pub struct ScanRequest {
     pub navi_url: String,
@@ -29,61 +21,6 @@ static SCAN_TX: std::sync::OnceLock<mpsc::UnboundedSender<ScanRequest>> = std::s
 
 pub fn bind_scan(tx: mpsc::UnboundedSender<ScanRequest>) {
     let _ = SCAN_TX.set(tx);
-}
-
-pub async fn repair(db: &Db, pg: &mut crate::pg::Pg) -> Result<usize> {
-    let jobs = store::jobs_with_sync(db, SYNC_PG)?;
-    let mut filled = 0usize;
-    for job in jobs {
-        if pg.has_markdown(&job.pykm, &job.paper_id).await? {
-            continue;
-        }
-        let dir = paths::paper_dir(&job.pykm, job.year, &job.paper_id)?;
-        let snap = crate::pg::load_snapshot(&job.pykm, job.year, &job.paper_id)?;
-        let pdf_path = dir.join("paper.pdf");
-        let pdf_ok = is_pdf_file(&pdf_path);
-        let md_path = dir.join("paper.md");
-        let markdown = std::fs::read_to_string(&md_path).unwrap_or_default();
-        let text = mineru::plain_markdown(&markdown);
-        let md_ok = !text.trim().is_empty();
-        if let Some(info) = &snap {
-            pg.save_metadata(&job.pykm, &job.name, info).await?;
-        }
-        if pdf_ok {
-            let (sha, bytes) = file_sha256(&pdf_path)?;
-            let rel = paths::rel_to_runtime(&pdf_path);
-            let dbcode = if job.dbcode.is_empty() { "CJFQ" } else { job.dbcode.as_str() };
-            pg.save_pdf(&job.pykm, &job.name, dbcode, &job.paper_id, &job.title, &rel, &sha, bytes)
-                .await?;
-        }
-        if md_ok {
-            let headings = markdown_headings(&text);
-            let dbcode = if job.dbcode.is_empty() { "CJFQ".to_string() } else { job.dbcode.clone() };
-            pg.save_markdown(
-                &job.pykm,
-                &job.name,
-                &dbcode,
-                &job.paper_id,
-                &job.title,
-                &text,
-                &headings,
-            )
-            .await?;
-            filled += 1;
-            continue;
-        }
-        let next = if pdf_ok {
-            SYNC_PDF
-        } else if snap.is_some() {
-            SYNC_META
-        } else {
-            ""
-        };
-        store::set_sync(db, &job.pykm, &job.paper_id, next)?;
-        let label = if next.is_empty() { "目录" } else { next };
-        logbuf::line(format!("入库记录不完整, {} 改从 {label} 继续", job.paper_id));
-    }
-    Ok(filled)
 }
 
 pub fn request_scan(navi_url: String, years: (i32, i32)) {
@@ -124,14 +61,23 @@ pub async fn run_stage(db: Db, stage: Stage) {
         }
     }
     loop {
-        if store::is_paused(&db).unwrap_or(true) {
+        if store::stage_paused(&db, stage).unwrap_or(true) {
             tokio::time::sleep(Duration::from_millis(300)).await;
+            continue;
+        }
+        if stage == Stage::Index && crate::config::load().map(|item| item.embed_url.trim().is_empty()).unwrap_or(true) {
+            if !token_logged {
+                logbuf::line("config.json 里没有 embed_url, 索引阶段停着");
+                token_logged = true;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
             continue;
         }
         let acted = match stage {
             Stage::Meta => step_meta(&db, &mut slot).await,
             Stage::Pdf => Ok(false),
-            Stage::Mineru => step_mineru(&db, &mut slot, &mut token_logged).await,
+            Stage::Convert => step_mineru(&db, &mut slot, &mut token_logged).await,
+            Stage::Index => step_index(&db, &mut slot).await,
         };
         match acted {
             Ok(true) if slot.hold => {
@@ -246,7 +192,7 @@ async fn pdf_lane(
         let Some(job) = rx.recv().await else {
             return;
         };
-        if store::is_paused(&db).unwrap_or(true) {
+        if store::stage_paused(&db, Stage::Pdf).unwrap_or(true) {
             let _ = store::release(&db, &job.pykm, &job.paper_id);
             continue;
         }
@@ -280,11 +226,11 @@ async fn dispatch_pdf(
             }
             continue;
         }
-        if store::is_paused(&db).unwrap_or(true) {
+        if store::stage_paused(&db, Stage::Pdf).unwrap_or(true) {
             tokio::time::sleep(Duration::from_millis(300)).await;
             continue;
         }
-        match store::claim(&db, &[SYNC_META]) {
+        match store::claim(&db, Stage::Pdf) {
             Ok(Some(job)) => {
                 let pick = pick_index(idle.len());
                 let id = idle.swap_remove(pick);
@@ -325,7 +271,7 @@ fn pick_index(len: usize) -> usize {
 }
 
 async fn step_meta(db: &Db, slot: &mut PgSlot) -> Result<bool> {
-    let Some(job) = store::claim(db, &[""])? else {
+    let Some(job) = store::claim(db, Stage::Meta)? else {
         crate::lane::idle();
         return Ok(false);
     };
@@ -341,7 +287,7 @@ const MINERU_BATCH: usize = 50;
 
 fn pull_pdf(db: &Db, claimed: &mut Vec<PaperJob>) -> Result<()> {
     while claimed.len() < MINERU_BATCH {
-        match store::claim(db, &[SYNC_PDF])? {
+        match store::claim(db, Stage::Convert)? {
             Some(job) => claimed.push(job),
             None => break,
         }
@@ -376,11 +322,7 @@ async fn claim_pdf_batch(db: &Db) -> Result<Vec<PaperJob>> {
 async fn step_mineru(db: &Db, slot: &mut PgSlot, token_logged: &mut bool) -> Result<bool> {
     let claimed = claim_pdf_batch(db).await?;
     if claimed.is_empty() {
-        let Some(job) = store::claim(db, &[SYNC_MD])? else {
-            return Ok(false);
-        };
-        text_or_note(db, slot, job).await?;
-        return Ok(true);
+        return Ok(false);
     }
     let mut waiting = Vec::new();
     let mut jobs = Vec::new();
@@ -396,7 +338,7 @@ async fn step_mineru(db: &Db, slot: &mut PgSlot, token_logged: &mut bool) -> Res
                 waiting.push(job);
             }
             Ok(None) => text_or_note(db, slot, job).await?,
-            Err(err) => settle(db, &job, Stage::Mineru, err)?,
+            Err(err) => settle(db, &job, Stage::Convert, err)?,
         }
     }
     if slot.hold || jobs.is_empty() {
@@ -438,7 +380,7 @@ async fn step_mineru(db: &Db, slot: &mut PgSlot, token_logged: &mut bool) -> Res
                 }
                 match result {
                     Ok(_) => text_or_note(db, slot, job).await?,
-                    Err(err) => settle(db, &job, Stage::Mineru, err)?,
+                    Err(err) => settle(db, &job, Stage::Convert, err)?,
                 }
             }
             for job in jobs_left {
@@ -448,7 +390,7 @@ async fn step_mineru(db: &Db, slot: &mut PgSlot, token_logged: &mut bool) -> Res
         Err(err) => {
             let message = err.to_string();
             for job in &waiting {
-                settle(db, job, Stage::Mineru, Error::msg(message.clone()))?;
+                settle(db, job, Stage::Convert, Error::msg(message.clone()))?;
             }
         }
     }
@@ -456,7 +398,7 @@ async fn step_mineru(db: &Db, slot: &mut PgSlot, token_logged: &mut bool) -> Res
 }
 
 fn prepare_pdf(job: &PaperJob) -> Result<Option<ConvertJob>> {
-    let dir = paths::paper_dir(&job.pykm, job.year, &job.paper_id)?;
+    let dir = paths::paper_dir(&job.pykm, job.year, &job.issue, &job.paper_id)?;
     let md_path = dir.join("paper.md");
     if md_path.is_file() && std::fs::metadata(&md_path)?.len() > 0 {
         return Ok(None);
@@ -473,8 +415,8 @@ fn prepare_pdf(job: &PaperJob) -> Result<Option<ConvertJob>> {
 }
 
 async fn text_or_note(db: &Db, slot: &mut PgSlot, job: PaperJob) -> Result<()> {
-    if let Err(err) = finish_text(db, slot, &job).await {
-        note_pg(slot, db, &job, Stage::Mineru, err)?;
+        if let Err(err) = finish_text(db, &job).await {
+        note_pg(slot, db, &job, Stage::Convert, err)?;
     }
     Ok(())
 }
@@ -483,7 +425,7 @@ async fn meta_one(db: &Db, slot: &mut PgSlot, job: &PaperJob) -> Result<()> {
     if job.href.trim().is_empty() {
         return Err(Error::msg("没有详情链接"));
     }
-    let mut info = if let Some(saved) = crate::pg::load_snapshot(&job.pykm, job.year, &job.paper_id)? {
+    let mut info = if let Some(saved) = crate::pg::load_snapshot(&job.pykm, job.year, &job.issue, &job.paper_id)? {
         logbuf::line(format!("续跑题录 {} {}", job.paper_id, saved.title));
         saved
     } else {
@@ -522,8 +464,9 @@ async fn meta_one(db: &Db, slot: &mut PgSlot, job: &PaperJob) -> Result<()> {
         db,
         &job.pykm,
         &job.paper_id,
+        Stage::Meta,
         &Finish {
-            sync: SYNC_META.to_string(),
+            state: ST_DONE.to_string(),
             error: String::new(),
             title: Some(info.title.clone()),
             year: (info.year > 0).then_some(info.year),
@@ -537,7 +480,7 @@ async fn meta_one(db: &Db, slot: &mut PgSlot, job: &PaperJob) -> Result<()> {
 }
 
 async fn pdf_one(db: &Db, slot: &mut PgSlot, job: &PaperJob) -> Result<()> {
-    let dir = paths::paper_dir(&job.pykm, job.year, &job.paper_id)?;
+    let dir = paths::paper_dir(&job.pykm, job.year, &job.issue, &job.paper_id)?;
     let pdf_path = dir.join("paper.pdf");
     if !is_pdf_file(&pdf_path) {
         session::check_login().await?;
@@ -568,19 +511,15 @@ async fn pdf_one(db: &Db, slot: &mut PgSlot, job: &PaperJob) -> Result<()> {
     if !is_pdf_file(&pdf_path) {
         return Err(Error::msg("下载结果不是 PDF"));
     }
-    let (sha, bytes) = file_sha256(&pdf_path)?;
-    let rel = paths::rel_to_runtime(&pdf_path);
-    let dbcode = if job.dbcode.is_empty() { "CJFQ" } else { job.dbcode.as_str() };
-    slot.get()
-        .await?
-        .save_pdf(&job.pykm, &job.name, dbcode, &job.paper_id, &job.title, &rel, &sha, bytes)
-        .await?;
+    let _ = slot;
+    let bytes = std::fs::metadata(&pdf_path).map(|item| item.len()).unwrap_or(0);
     store::complete(
         db,
         &job.pykm,
         &job.paper_id,
+        Stage::Pdf,
         &Finish {
-            sync: SYNC_PDF.to_string(),
+            state: ST_DONE.to_string(),
             error: String::new(),
             title: None,
             year: None,
@@ -597,26 +536,20 @@ async fn pdf_one(db: &Db, slot: &mut PgSlot, job: &PaperJob) -> Result<()> {
     Ok(())
 }
 
-async fn finish_text(db: &Db, slot: &mut PgSlot, job: &PaperJob) -> Result<()> {
-    let dir = paths::paper_dir(&job.pykm, job.year, &job.paper_id)?;
+async fn finish_text(db: &Db, job: &PaperJob) -> Result<()> {
+    let dir = paths::paper_dir(&job.pykm, job.year, &job.issue, &job.paper_id)?;
     let path = dir.join("paper.md");
     let raw = std::fs::read_to_string(&path)?;
-    let text = mineru::plain_markdown(&raw);
-    if text != raw {
-        crate::pg::write_atomic(&path, text.as_bytes())?;
+    if raw.trim().is_empty() {
+        return Err(Error::msg("paper.md 是空的"));
     }
-    let headings = markdown_headings(&text);
-    let dbcode = if job.dbcode.is_empty() { "CJFQ".to_string() } else { job.dbcode.clone() };
-    slot.get()
-        .await?
-        .save_markdown(&job.pykm, &job.name, &dbcode, &job.paper_id, &job.title, &text, &headings)
-        .await?;
     store::complete(
         db,
         &job.pykm,
         &job.paper_id,
+        Stage::Convert,
         &Finish {
-            sync: SYNC_PG.to_string(),
+            state: ST_DONE.to_string(),
             error: String::new(),
             title: None,
             year: None,
@@ -625,7 +558,44 @@ async fn finish_text(db: &Db, slot: &mut PgSlot, job: &PaperJob) -> Result<()> {
             href: None,
         },
     )?;
-    logbuf::line(format!("已入库 {} {}", job.paper_id, job.title));
+    logbuf::line(format!("已转换 {} {}", job.paper_id, job.title));
+    Ok(())
+}
+
+async fn step_index(db: &Db, slot: &mut PgSlot) -> Result<bool> {
+    let Some(job) = store::claim(db, Stage::Index)? else {
+        return Ok(false);
+    };
+    if let Err(err) = index_one(db, slot, &job).await {
+        note_pg(slot, db, &job, Stage::Index, err)?;
+    }
+    Ok(true)
+}
+
+async fn index_one(db: &Db, slot: &mut PgSlot, job: &PaperJob) -> Result<()> {
+    let dir = paths::paper_dir(&job.pykm, job.year, &job.issue, &job.paper_id)?;
+    let path = dir.join("paper.md");
+    let raw = std::fs::read_to_string(&path).map_err(|_| Error::msg("没有 paper.md, 无法建索引"))?;
+    if raw.trim().is_empty() {
+        return Err(Error::msg("paper.md 是空的"));
+    }
+    let count = crate::rag::write_index(slot.get().await?, &job.pykm, &job.paper_id, &raw).await?;
+    store::complete(
+        db,
+        &job.pykm,
+        &job.paper_id,
+        Stage::Index,
+        &Finish {
+            state: ST_DONE.to_string(),
+            error: String::new(),
+            title: None,
+            year: None,
+            issue: None,
+            dbcode: None,
+            href: None,
+        },
+    )?;
+    logbuf::line(format!("已索引 {} {} 块 {}", job.paper_id, count, job.title));
     Ok(())
 }
 
@@ -643,19 +613,19 @@ fn note_pg(slot: &mut PgSlot, db: &Db, job: &PaperJob, stage: Stage, err: Error)
 fn settle(db: &Db, job: &PaperJob, stage: Stage, err: Error) -> Result<()> {
     match (&stage, &err) {
         (_, Error::Blocked) => {
-            store::set_paused(db, true)?;
+            store::set_stage_paused(db, stage, true)?;
             store::release(db, &job.pykm, &job.paper_id)?;
             logbuf::line(err.to_string());
         }
         (Stage::Pdf, Error::NotSubscribed) => finish_nopdf(db, job, "当前机构未订购 PDF")?,
         (Stage::Pdf, Error::Msg(text)) if text.contains("没有 PDF") => finish_nopdf(db, job, text)?,
         (Stage::Pdf, Error::Msg(text)) if text.contains("已被知网暂停") => {
-            store::set_paused(db, true)?;
-            store::fail(db, &job.pykm, &job.paper_id, text)?;
+            store::set_stage_paused(db, Stage::Pdf, true)?;
+            store::fail(db, &job.pykm, &job.paper_id, Stage::Pdf, text)?;
             logbuf::line(text.clone());
         }
         _ => {
-            store::fail(db, &job.pykm, &job.paper_id, &err.to_string())?;
+            store::fail(db, &job.pykm, &job.paper_id, stage, &err.to_string())?;
             logbuf::line(format!("{} {}", job.paper_id, err));
         }
     }
@@ -667,8 +637,9 @@ fn finish_nopdf(db: &Db, job: &PaperJob, error: &str) -> Result<()> {
         db,
         &job.pykm,
         &job.paper_id,
+        Stage::Pdf,
         &Finish {
-            sync: SYNC_NOPDF.to_string(),
+            state: ST_NOPDF.to_string(),
             error: error.to_string(),
             title: None,
             year: None,
@@ -684,18 +655,6 @@ fn finish_nopdf(db: &Db, job: &PaperJob, error: &str) -> Result<()> {
 fn hold_back(err: &Error) -> bool {
     let text = err.to_string().to_ascii_lowercase();
     text.contains("postgres") || text.contains("connection") || text.contains("pg_url")
-}
-
-fn markdown_headings(markdown: &str) -> Vec<String> {
-    markdown
-        .lines()
-        .filter_map(|line| {
-            let text = line.trim();
-            text.starts_with('#').then(|| text.trim_start_matches('#').trim().to_string())
-        })
-        .filter(|text| !text.is_empty())
-        .take(40)
-        .collect()
 }
 
 fn is_pdf_file(path: &Path) -> bool {
@@ -723,14 +682,6 @@ fn is_pdf_file(path: &Path) -> bool {
         return false;
     }
     tail.windows(5).any(|item| item == b"%%EOF")
-}
-
-fn file_sha256(path: &Path) -> Result<(String, i64)> {
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let bytes = std::io::copy(&mut file, &mut hasher)?;
-    let hex = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
-    Ok((hex, i64::try_from(bytes).unwrap_or(i64::MAX)))
 }
 
 struct PgSlot {

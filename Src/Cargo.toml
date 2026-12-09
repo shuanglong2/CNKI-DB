@@ -22,6 +22,7 @@ form_urlencoded = "1"
 httpdate = "1"
 gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 image = "0.25"
+jieba-rs = "0.7"
 regex = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 scraper = "0.22"

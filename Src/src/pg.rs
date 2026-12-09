@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -10,7 +9,7 @@ use crate::logbuf;
 use crate::paper::PaperInfo;
 use crate::paths;
 
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 
 pub struct Pg {
     client: Client,
@@ -72,17 +71,6 @@ impl Pg {
         Ok(Self { client })
     }
 
-    pub async fn has_markdown(&self, pykm: &str, paper_id: &str) -> Result<bool> {
-        let row = self
-            .client
-            .query_opt(
-                "SELECT markdown IS NOT NULL AND length(markdown) > 0
-                 FROM papers WHERE pykm = $1 AND paper_id = $2",
-                &[&pykm, &paper_id],
-            )
-            .await?;
-        Ok(row.is_some_and(|item| item.get(0)))
-    }
 
     pub async fn ping(&self) -> Result<String> {
         let name: String = self.client.query_one("SELECT current_database()::text", &[]).await?.get(0);
@@ -93,21 +81,20 @@ impl Pg {
         Ok(name)
     }
 
-    /// 旧结构和旧记录直接丢掉. 丢掉之前, 把题录写到论文目录的 meta.json, 方便断点续跑.
     pub async fn install(&self) -> Result<bool> {
         let version = self.version().await?;
         if version == SCHEMA_VERSION {
             return Ok(false);
         }
-        if self.old_papers().await? {
-            self.export_old().await?;
-            logbuf::line("旧题录已写到本地 meta.json");
-        }
+        self.client
+            .batch_execute("CREATE EXTENSION IF NOT EXISTS vector")
+            .await
+            .map_err(|err| Error::msg(format!("PostgreSQL 没有 vector 扩展, 无法建立向量索引: {err}")))?;
         self.client
             .batch_execute(INSTALL_SQL)
             .await
             .map_err(|err| Error::msg(format!("重建数据库失败: {err}")))?;
-        logbuf::line("已清空 cnki 库, 使用新表结构");
+        logbuf::line("已清空 cnki 库, 使用 schema 3");
         Ok(true)
     }
 
@@ -118,6 +105,7 @@ impl Pg {
             info.journal.trim().to_string()
         };
         let year = (info.year > 0).then_some(info.year);
+        let rel = paths::paper_rel(pykm, info.year, &info.issue, &info.filename);
         let tx = self.client.transaction().await?;
         tx.execute(
             "INSERT INTO journals (pykm, name) VALUES ($1, $2)
@@ -129,11 +117,11 @@ impl Pg {
             "INSERT INTO papers (
                 pykm, paper_id, dbcode, title, source_name, year, online_first,
                 volume, issue, pages, doi, url, abstract, keywords, funds, classifications,
-                authors, corresponding, affiliations
+                authors, corresponding, affiliations, relpath
              ) VALUES (
                 $1, $2, $3, $4, $5, $6, $7,
                 $8, $9, $10, $11, $12, $13, $14, $15, $16,
-                $17, $18, $19
+                $17, $18, $19, $20
              )
              ON CONFLICT (pykm, paper_id) DO UPDATE SET
                 dbcode = EXCLUDED.dbcode,
@@ -153,6 +141,7 @@ impl Pg {
                 authors = EXCLUDED.authors,
                 corresponding = EXCLUDED.corresponding,
                 affiliations = EXCLUDED.affiliations,
+                relpath = EXCLUDED.relpath,
                 updated_at = now()",
             &[
                 &pykm,
@@ -174,82 +163,10 @@ impl Pg {
                 &info.authors,
                 &info.corresponding,
                 &info.affiliations,
+                &rel,
             ],
         )
         .await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
-    pub async fn save_pdf(
-        &self,
-        pykm: &str,
-        journal: &str,
-        dbcode: &str,
-        paper_id: &str,
-        title: &str,
-        rel_path: &str,
-        sha256: &str,
-        bytes: i64,
-    ) -> Result<()> {
-        self.client
-            .execute(
-                "INSERT INTO journals (pykm, name) VALUES ($1, $2)
-                 ON CONFLICT (pykm) DO UPDATE SET name = CASE
-                    WHEN journals.name = '' THEN EXCLUDED.name ELSE journals.name END",
-                &[&pykm, &journal],
-            )
-            .await?;
-        let n = self
-            .client
-            .execute(
-                "INSERT INTO papers (pykm, paper_id, dbcode, title, pdf_relpath, pdf_sha256, pdf_bytes)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7)
-                 ON CONFLICT (pykm, paper_id) DO UPDATE SET
-                    pdf_relpath = EXCLUDED.pdf_relpath,
-                    pdf_sha256 = EXCLUDED.pdf_sha256,
-                    pdf_bytes = EXCLUDED.pdf_bytes,
-                    updated_at = now()",
-                &[&pykm, &paper_id, &dbcode, &title, &rel_path, &sha256, &bytes],
-            )
-            .await?;
-        if n == 0 {
-            return Err(Error::msg(format!("PDF 没有写入数据库 {paper_id}")));
-        }
-        Ok(())
-    }
-
-    pub async fn save_markdown(
-        &mut self,
-        pykm: &str,
-        journal: &str,
-        dbcode: &str,
-        paper_id: &str,
-        title: &str,
-        markdown: &str,
-        headings: &[String],
-    ) -> Result<()> {
-        let tx = self.client.transaction().await?;
-        tx.execute(
-            "INSERT INTO journals (pykm, name) VALUES ($1, $2)
-             ON CONFLICT (pykm) DO NOTHING",
-            &[&pykm, &journal],
-        )
-        .await?;
-        let n = tx
-            .execute(
-                "INSERT INTO papers (pykm, paper_id, dbcode, title, markdown, headings)
-                 VALUES ($1, $2, $3, $4, $5, $6)
-                 ON CONFLICT (pykm, paper_id) DO UPDATE SET
-                    markdown = EXCLUDED.markdown,
-                    headings = EXCLUDED.headings,
-                    updated_at = now()",
-                &[&pykm, &paper_id, &dbcode, &title, &markdown, &headings],
-            )
-            .await?;
-        if n == 0 {
-            return Err(Error::msg(format!("正文没有写入数据库 {paper_id}")));
-        }
         tx.commit().await?;
         Ok(())
     }
@@ -270,104 +187,17 @@ impl Pg {
         Ok(row.get(0))
     }
 
-    async fn old_papers(&self) -> Result<bool> {
-        let row = self
-            .client
-            .query_one(
-                "SELECT EXISTS (
-                    SELECT 1 FROM information_schema.columns
-                    WHERE table_schema = 'public' AND table_name = 'papers' AND column_name = 'filename'
-                 )",
-                &[],
-            )
-            .await?;
-        Ok(row.get(0))
+    pub fn client(&self) -> &Client {
+        &self.client
     }
 
-    async fn export_old(&self) -> Result<()> {
-        let authors = self
-            .client
-            .query(
-                "SELECT pykm, dbcode, filename, name, is_corresponding
-                 FROM paper_authors
-                 ORDER BY pykm, dbcode, filename, seq",
-                &[],
-            )
-            .await?;
-        let mut author_map: HashMap<(String, String, String), (Vec<String>, Vec<String>)> = HashMap::new();
-        for row in &authors {
-            let key = (row.get(0), row.get(1), row.get(2));
-            let name: String = row.get(3);
-            let corresponding: bool = row.get(4);
-            let entry = author_map.entry(key).or_default();
-            if corresponding {
-                entry.1.push(name.clone());
-            }
-            entry.0.push(name);
-        }
-        let affiliations = self
-            .client
-            .query(
-                "SELECT pykm, dbcode, filename, name
-                 FROM paper_affiliations
-                 ORDER BY pykm, dbcode, filename, seq",
-                &[],
-            )
-            .await?;
-        let mut org_map: HashMap<(String, String, String), Vec<String>> = HashMap::new();
-        for row in &affiliations {
-            let key = (row.get(0), row.get(1), row.get(2));
-            org_map.entry(key).or_default().push(row.get(3));
-        }
-        let papers = self
-            .client
-            .query(
-                "SELECT pykm, dbcode, filename, title, source_name, year, online_first,
-                        volume, issue, pages, doi, url, abstract, keywords, funds, classifications
-                 FROM papers",
-                &[],
-            )
-            .await?;
-        for row in &papers {
-            let pykm: String = row.get(0);
-            let dbcode: String = row.get(1);
-            let paper_id: String = row.get(2);
-            let year: Option<i32> = row.get(5);
-            let year = year.unwrap_or(0);
-            let key = (pykm.clone(), dbcode.clone(), paper_id.clone());
-            let (authors, corresponding) = author_map.remove(&key).unwrap_or_default();
-            let affiliations = org_map.remove(&key).unwrap_or_default();
-            let keywords: Vec<String> = row.get(13);
-            let funds: Vec<String> = row.get(14);
-            let classifications: Vec<String> = row.get(15);
-            let snap = Snap {
-                title: row.get(3),
-                authors,
-                keywords,
-                abstract_text: row.get::<_, Option<String>>(12).unwrap_or_default(),
-                year,
-                online_first: row.get(6),
-                journal: row.get(4),
-                volume: row.get::<_, Option<String>>(7).unwrap_or_default(),
-                issue: row.get::<_, Option<String>>(8).unwrap_or_default(),
-                pages: row.get::<_, Option<String>>(9).unwrap_or_default(),
-                doi: row.get::<_, Option<String>>(10).unwrap_or_default(),
-                url: row.get::<_, Option<String>>(11).unwrap_or_default(),
-                filename: paper_id.clone(),
-                dbcode,
-                affiliations,
-                funds,
-                classifications,
-                corresponding,
-            };
-            write_snap(&pykm, year, &paper_id, &snap)?;
-        }
-        Ok(())
+    pub fn client_mut(&mut self) -> &mut Client {
+        &mut self.client
     }
 }
 
-pub fn load_snapshot(pykm: &str, year: i32, paper_id: &str) -> Result<Option<PaperInfo>> {
-    let path = snap_path(pykm, year, paper_id)?;
+pub fn load_snapshot(pykm: &str, year: i32, issue: &str, paper_id: &str) -> Result<Option<PaperInfo>> {
+    let path = snap_path(pykm, year, issue, paper_id)?;
     if !path.is_file() {
         return Ok(None);
     }
@@ -433,13 +263,13 @@ pub fn store_snapshot(pykm: &str, year: i32, paper_id: &str, info: &PaperInfo) -
 }
 
 fn write_snap(pykm: &str, year: i32, paper_id: &str, snap: &Snap) -> Result<()> {
-    let path = snap_path(pykm, year, paper_id)?;
+    let path = snap_path(pykm, year, &snap.issue, paper_id)?;
     let text = serde_json::to_string_pretty(snap).map_err(|err| Error::msg(format!("题录无法保存: {err}")))?;
     write_atomic(&path, text.as_bytes())
 }
 
-fn snap_path(pykm: &str, year: i32, paper_id: &str) -> Result<std::path::PathBuf> {
-    Ok(paths::paper_dir(pykm, year, paper_id)?.join("meta.json"))
+fn snap_path(pykm: &str, year: i32, issue: &str, paper_id: &str) -> Result<std::path::PathBuf> {
+    Ok(paths::paper_dir(pykm, year, issue, paper_id)?.join("meta.json"))
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -468,6 +298,7 @@ fn blank_owned(value: &str) -> Option<String> {
 }
 
 const INSTALL_SQL: &str = "
+DROP TABLE IF EXISTS chunks CASCADE;
 DROP TABLE IF EXISTS paper_references CASCADE;
 DROP TABLE IF EXISTS paper_images CASCADE;
 DROP TABLE IF EXISTS paper_affiliations CASCADE;
@@ -481,7 +312,7 @@ DROP FUNCTION IF EXISTS text_array_join(text[], text);
 CREATE TABLE schema_meta (
     version integer PRIMARY KEY
 );
-INSERT INTO schema_meta (version) VALUES (2);
+INSERT INTO schema_meta (version) VALUES (3);
 CREATE TABLE journals (
     pykm text PRIMARY KEY,
     name text NOT NULL,
@@ -508,12 +339,21 @@ CREATE TABLE papers (
     corresponding text[] NOT NULL DEFAULT '{}',
     affiliations text[] NOT NULL DEFAULT '{}',
     headings text[] NOT NULL DEFAULT '{}',
-    pdf_relpath text,
-    pdf_sha256 text,
-    pdf_bytes bigint,
-    markdown text,
+    relpath text NOT NULL DEFAULT '',
     updated_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (pykm, paper_id)
 );
 CREATE INDEX papers_year ON papers (pykm, year);
+CREATE TABLE chunks (
+    pykm text NOT NULL,
+    paper_id text NOT NULL,
+    ordinal integer NOT NULL,
+    section text NOT NULL DEFAULT '',
+    body text NOT NULL,
+    terms tsvector NOT NULL,
+    embedding halfvec(1024),
+    PRIMARY KEY (pykm, paper_id, ordinal)
+);
+CREATE INDEX chunks_terms ON chunks USING gin (terms);
+CREATE INDEX chunks_embedding ON chunks USING hnsw (embedding halfvec_cosine_ops);
 ";

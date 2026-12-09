@@ -7,11 +7,60 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::error::{Error, Result};
 use crate::paths;
 
-pub const SYNC_META: &str = "元数据";
-pub const SYNC_PDF: &str = "PDF";
-pub const SYNC_MD: &str = "Markdown";
-pub const SYNC_PG: &str = "入库";
-pub const SYNC_NOPDF: &str = "无PDF";
+pub const ST_QUEUE: &str = "排队";
+pub const ST_DONE: &str = "完成";
+pub const ST_FAIL: &str = "失败";
+pub const ST_NOPDF: &str = "无PDF";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Meta,
+    Pdf,
+    Convert,
+    Index,
+}
+
+impl Stage {
+    pub fn key(self) -> &'static str {
+        match self {
+            Stage::Meta => "meta",
+            Stage::Pdf => "pdf",
+            Stage::Convert => "convert",
+            Stage::Index => "idx",
+        }
+    }
+
+    pub fn column(self) -> &'static str {
+        self.key()
+    }
+
+    pub fn error_column(self) -> &'static str {
+        match self {
+            Stage::Meta => "meta_error",
+            Stage::Pdf => "pdf_error",
+            Stage::Convert => "convert_error",
+            Stage::Index => "idx_error",
+        }
+    }
+
+    pub fn pause_key(self) -> &'static str {
+        match self {
+            Stage::Meta => "pause_meta",
+            Stage::Pdf => "pause_pdf",
+            Stage::Convert => "pause_convert",
+            Stage::Index => "pause_idx",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Stage::Meta => "元数据",
+            Stage::Pdf => "PDF",
+            Stage::Convert => "转换",
+            Stage::Index => "索引",
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Db(Arc<Mutex<Connection>>);
@@ -32,9 +81,11 @@ pub struct JournalRow {
 pub struct YearStat {
     pub year: i32,
     pub papers: i64,
-    pub stored: i64,
+    pub meta_done: i64,
+    pub pdf_done: i64,
     pub nopdf: i64,
-    pub catalog: i64,
+    pub convert_done: i64,
+    pub index_done: i64,
 }
 
 pub struct AddOutcome {
@@ -43,13 +94,21 @@ pub struct AddOutcome {
 }
 
 #[derive(Clone)]
+#[derive(Clone, Copy, Default)]
+pub struct StageTotals {
+    pub queued: i64,
+    pub done: i64,
+    pub failed: i64,
+}
+
+#[derive(Clone)]
 pub struct Totals {
     pub papers: i64,
-    pub waiting_meta: i64,
-    pub waiting_pdf: i64,
-    pub waiting_mineru: i64,
-    pub stored: i64,
-    pub failed: i64,
+    pub meta: StageTotals,
+    pub pdf: StageTotals,
+    pub convert: StageTotals,
+    pub index: StageTotals,
+    pub pdf_none: i64,
 }
 
 pub struct FailItem {
@@ -65,9 +124,10 @@ pub struct QueueItem {
     pub title: String,
     pub error: String,
     pub busy: bool,
-    pub sync: String,
+    pub state: String,
 }
 
+#[derive(Clone)]
 pub struct PaperJob {
     pub pykm: String,
     pub name: String,
@@ -77,11 +137,11 @@ pub struct PaperJob {
     pub title: String,
     pub href: String,
     pub dbcode: String,
-    pub sync: String,
+    pub state: String,
 }
 
 pub struct Finish {
-    pub sync: String,
+    pub state: String,
     pub error: String,
     pub title: Option<String>,
     pub year: Option<i32>,
@@ -93,7 +153,8 @@ pub struct Finish {
 pub enum QueueKind {
     Meta,
     Pdf,
-    Mineru,
+    Convert,
+    Index,
 }
 
 pub struct ListedPaper {
@@ -124,7 +185,10 @@ pub fn open() -> Result<Db> {
         );
         CREATE UNIQUE INDEX IF NOT EXISTS journals_pykm
             ON journals(pykm) WHERE pykm IS NOT NULL AND pykm != '';
-        INSERT INTO app (key, value) VALUES ('paused', '1') ON CONFLICT (key) DO NOTHING;
+        INSERT INTO app (key, value) VALUES ('pause_meta', '1') ON CONFLICT (key) DO NOTHING;
+        INSERT INTO app (key, value) VALUES ('pause_pdf', '1') ON CONFLICT (key) DO NOTHING;
+        INSERT INTO app (key, value) VALUES ('pause_convert', '1') ON CONFLICT (key) DO NOTHING;
+        INSERT INTO app (key, value) VALUES ('pause_idx', '1') ON CONFLICT (key) DO NOTHING;
         CREATE TABLE IF NOT EXISTS plan_years (
             navi_url TEXT NOT NULL,
             year INTEGER NOT NULL,
@@ -134,7 +198,29 @@ pub fn open() -> Result<Db> {
     )?;
     ensure_hidden(&conn)?;
     ensure_note(&conn)?;
+    drop_legacy_queues(&conn)?;
     Ok(Db(Arc::new(Mutex::new(conn))))
+}
+
+fn drop_legacy_queues(conn: &Connection) -> Result<()> {
+    for name in paper_tables(conn)? {
+        if column_exists(conn, &name, "sync")? || !column_exists(conn, &name, "idx")? {
+            conn.execute(&format!("DROP TABLE {name}"), [])?;
+            crate::logbuf::line(format!("已丢弃旧队列 {name}"));
+        }
+    }
+    Ok(())
+}
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for name in names {
+        if name? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn ensure_hidden(conn: &Connection) -> Result<()> {
@@ -168,7 +254,7 @@ pub fn recover(db: &Db) -> Result<()> {
     let resumed = with(db, |conn| {
         let mut resumed = 0usize;
         for name in paper_tables(conn)? {
-            resumed += conn.execute(&format!("UPDATE {name} SET busy = 0 WHERE busy != 0"), [])?;
+            resumed += conn.execute(&format!("UPDATE {name} SET busy = '' WHERE busy != ''"), [])?;
         }
         Ok(resumed)
     })?;
@@ -178,22 +264,26 @@ pub fn recover(db: &Db) -> Result<()> {
     Ok(())
 }
 
-pub fn is_paused(db: &Db) -> Result<bool> {
+pub fn stage_paused(db: &Db, stage: Stage) -> Result<bool> {
     with(db, |conn| {
         let value: String = conn
-            .query_row("SELECT value FROM app WHERE key = 'paused'", [], |row| row.get(0))
+            .query_row(
+                "SELECT value FROM app WHERE key = ?1",
+                [stage.pause_key()],
+                |row| row.get(0),
+            )
             .unwrap_or_else(|_| "1".to_string());
         Ok(value != "0")
     })
 }
 
-pub fn set_paused(db: &Db, paused: bool) -> Result<()> {
+pub fn set_stage_paused(db: &Db, stage: Stage, paused: bool) -> Result<()> {
     let value = if paused { "1" } else { "0" };
     with(db, |conn| {
         conn.execute(
-            "INSERT INTO app (key, value) VALUES ('paused', ?1)
+            "INSERT INTO app (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [value],
+            params![stage.pause_key(), value],
         )?;
         Ok(())
     })
@@ -283,31 +373,32 @@ pub fn journals(db: &Db) -> Result<Vec<JournalRow>> {
 }
 
 pub fn queue(db: &Db, kind: QueueKind) -> Result<(i64, Vec<QueueItem>)> {
-    let filter = match kind {
-        QueueKind::Meta => "sync = ''",
-        QueueKind::Pdf => "sync IN ('元数据', '无PDF')",
-        QueueKind::Mineru => "sync IN ('PDF', 'Markdown')",
-    };
+    let stage = kind.stage();
+    let column = stage.column();
+    let error = stage.error_column();
+    let filter = format!("{column} IN ('{ST_QUEUE}', '{ST_FAIL}') OR busy = '{column}'");
     with(db, |conn| {
         let mut total = 0i64;
         let mut items = Vec::new();
         for name in visible_tables(conn)? {
-            let count: i64 = conn.query_row(&format!("SELECT count(*) FROM {name} WHERE {filter}"), [], |row| row.get(0))?;
+            let count: i64 =
+                conn.query_row(&format!("SELECT count(*) FROM {name} WHERE {filter}"), [], |row| row.get(0))?;
             total += count;
             let mut stmt = conn.prepare(&format!(
-                "SELECT year, issue, title, error, busy, sync FROM {name}
+                "SELECT year, issue, title, {error}, busy, {column} FROM {name}
                  WHERE {filter}
                  ORDER BY year DESC, paper_id DESC
                  LIMIT 40"
             ))?;
             let rows = stmt.query_map([], |row| {
+                let busy: String = row.get(4)?;
                 Ok(QueueItem {
                     year: row.get(0)?,
                     issue: row.get(1)?,
                     title: row.get(2)?,
                     error: row.get(3)?,
-                    busy: row.get::<_, i64>(4)? != 0,
-                    sync: row.get(5)?,
+                    busy: !busy.is_empty(),
+                    state: row.get(5)?,
                 })
             })?;
             for row in rows {
@@ -320,25 +411,44 @@ pub fn queue(db: &Db, kind: QueueKind) -> Result<(i64, Vec<QueueItem>)> {
     })
 }
 
+impl QueueKind {
+    fn stage(self) -> Stage {
+        match self {
+            QueueKind::Meta => Stage::Meta,
+            QueueKind::Pdf => Stage::Pdf,
+            QueueKind::Convert => Stage::Convert,
+            QueueKind::Index => Stage::Index,
+        }
+    }
+}
+
 pub fn totals(db: &Db) -> Result<Totals> {
     with(db, |conn| {
         let mut totals = Totals {
             papers: 0,
-            waiting_meta: 0,
-            waiting_pdf: 0,
-            waiting_mineru: 0,
-            stored: 0,
-            failed: 0,
+            meta: StageTotals::default(),
+            pdf: StageTotals::default(),
+            convert: StageTotals::default(),
+            index: StageTotals::default(),
+            pdf_none: 0,
         };
         for name in visible_tables(conn)? {
             let row = conn.query_row(
                 &format!(
                     "SELECT count(*),
-                            count(CASE WHEN sync = '' THEN 1 END),
-                            count(CASE WHEN sync IN ('元数据', '无PDF') THEN 1 END),
-                            count(CASE WHEN sync IN ('PDF', 'Markdown') THEN 1 END),
-                            count(CASE WHEN sync = '入库' THEN 1 END),
-                            count(CASE WHEN error != '' THEN 1 END)
+                            count(CASE WHEN meta = '{ST_QUEUE}' THEN 1 END),
+                            count(CASE WHEN meta = '{ST_DONE}' THEN 1 END),
+                            count(CASE WHEN meta = '{ST_FAIL}' THEN 1 END),
+                            count(CASE WHEN pdf = '{ST_QUEUE}' THEN 1 END),
+                            count(CASE WHEN pdf = '{ST_DONE}' THEN 1 END),
+                            count(CASE WHEN pdf = '{ST_FAIL}' THEN 1 END),
+                            count(CASE WHEN pdf = '{ST_NOPDF}' THEN 1 END),
+                            count(CASE WHEN convert = '{ST_QUEUE}' THEN 1 END),
+                            count(CASE WHEN convert = '{ST_DONE}' THEN 1 END),
+                            count(CASE WHEN convert = '{ST_FAIL}' THEN 1 END),
+                            count(CASE WHEN idx = '{ST_QUEUE}' THEN 1 END),
+                            count(CASE WHEN idx = '{ST_DONE}' THEN 1 END),
+                            count(CASE WHEN idx = '{ST_FAIL}' THEN 1 END)
                      FROM {name}"
                 ),
                 [],
@@ -350,15 +460,31 @@ pub fn totals(db: &Db) -> Result<Totals> {
                         row.get::<_, i64>(3)?,
                         row.get::<_, i64>(4)?,
                         row.get::<_, i64>(5)?,
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, i64>(7)?,
+                        row.get::<_, i64>(8)?,
+                        row.get::<_, i64>(9)?,
+                        row.get::<_, i64>(10)?,
+                        row.get::<_, i64>(11)?,
+                        row.get::<_, i64>(12)?,
+                        row.get::<_, i64>(13)?,
                     ))
                 },
             )?;
             totals.papers += row.0;
-            totals.waiting_meta += row.1;
-            totals.waiting_pdf += row.2;
-            totals.waiting_mineru += row.3;
-            totals.stored += row.4;
-            totals.failed += row.5;
+            totals.meta.queued += row.1;
+            totals.meta.done += row.2;
+            totals.meta.failed += row.3;
+            totals.pdf.queued += row.4;
+            totals.pdf.done += row.5;
+            totals.pdf.failed += row.6;
+            totals.pdf_none += row.7;
+            totals.convert.queued += row.8;
+            totals.convert.done += row.9;
+            totals.convert.failed += row.10;
+            totals.index.queued += row.11;
+            totals.index.done += row.12;
+            totals.index.failed += row.13;
         }
         Ok(totals)
     })
@@ -369,8 +495,15 @@ pub fn recent_failures(db: &Db, limit: usize) -> Result<Vec<FailItem>> {
         let mut items = Vec::new();
         for name in visible_tables(conn)? {
             let mut stmt = conn.prepare(&format!(
-                "SELECT paper_id, title, error FROM {name}
-                 WHERE error != ''
+                "SELECT paper_id, title,
+                        CASE
+                            WHEN meta_error != '' THEN meta_error
+                            WHEN pdf_error != '' THEN pdf_error
+                            WHEN convert_error != '' THEN convert_error
+                            ELSE idx_error
+                        END
+                 FROM {name}
+                 WHERE meta_error != '' OR pdf_error != '' OR convert_error != '' OR idx_error != ''
                  ORDER BY rowid DESC
                  LIMIT ?1"
             ))?;
@@ -526,10 +659,50 @@ pub fn upsert_papers(db: &Db, pykm: &str, papers: &[ListedPaper]) -> Result<i64>
     })
 }
 
-pub fn claim(db: &Db, stages: &[&str]) -> Result<Option<PaperJob>> {
+pub fn enqueue(db: &Db, stage: Stage, pykm: Option<&str>, years: &[i32]) -> Result<i64> {
+    let years: Vec<i32> = years.iter().copied().filter(|year| *year > 0).collect();
+    let year_sql = if years.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " AND year IN ({})",
+            years.iter().map(|year| year.to_string()).collect::<Vec<_>>().join(", ")
+        )
+    };
+    let column = stage.column();
+    let error = stage.error_column();
+    let ready = match stage {
+        Stage::Meta => format!("{column} IN ('', '{ST_FAIL}')"),
+        Stage::Pdf => format!("meta = '{ST_DONE}' AND {column} IN ('', '{ST_FAIL}')"),
+        Stage::Convert => format!("pdf = '{ST_DONE}' AND {column} IN ('', '{ST_FAIL}')"),
+        Stage::Index => format!("convert = '{ST_DONE}' AND {column} IN ('', '{ST_FAIL}')"),
+    };
+    with(db, |conn| {
+        let mut changed = 0i64;
+        let tables = match pykm {
+            Some(code) => vec![table_name(code)?],
+            None => visible_tables(conn)?,
+        };
+        for table in tables {
+            if !table_exists(conn, &table)? {
+                continue;
+            }
+            changed += conn.execute(
+                &format!(
+                    "UPDATE {table} SET {column} = '{ST_QUEUE}', {error} = ''
+                     WHERE busy = '' AND {ready}{year_sql}"
+                ),
+                [],
+            )? as i64;
+        }
+        Ok(changed)
+    })
+}
+
+pub fn claim(db: &Db, stage: Stage) -> Result<Option<PaperJob>> {
     let conn = lock(db)?;
     conn.execute_batch("BEGIN IMMEDIATE")?;
-    let result = claim_in(&conn, stages);
+    let result = claim_one_stage(&conn, stage);
     if result.is_ok() {
         conn.execute_batch("COMMIT")?;
     } else {
@@ -538,15 +711,17 @@ pub fn claim(db: &Db, stages: &[&str]) -> Result<Option<PaperJob>> {
     result
 }
 
-pub fn complete(db: &Db, pykm: &str, paper_id: &str, finish: &Finish) -> Result<()> {
+pub fn complete(db: &Db, pykm: &str, paper_id: &str, stage: Stage, finish: &Finish) -> Result<()> {
     let table = table_name(pykm)?;
+    let column = stage.column();
+    let error = stage.error_column();
     with(db, |conn| {
         conn.execute(
             &format!(
                 "UPDATE {table} SET
-                    sync = ?1,
-                    error = ?2,
-                    busy = 0,
+                    {column} = ?1,
+                    {error} = ?2,
+                    busy = '',
                     title = coalesce(?3, title),
                     year = coalesce(?4, year),
                     issue = coalesce(?5, issue),
@@ -555,7 +730,7 @@ pub fn complete(db: &Db, pykm: &str, paper_id: &str, finish: &Finish) -> Result<
                  WHERE paper_id = ?8"
             ),
             params![
-                finish.sync,
+                finish.state,
                 finish.error,
                 finish.title,
                 finish.year,
@@ -569,60 +744,18 @@ pub fn complete(db: &Db, pykm: &str, paper_id: &str, finish: &Finish) -> Result<
     })
 }
 
-pub fn fail(db: &Db, pykm: &str, paper_id: &str, error: &str) -> Result<()> {
+pub fn fail(db: &Db, pykm: &str, paper_id: &str, stage: Stage, error: &str) -> Result<()> {
     let table = table_name(pykm)?;
     let error = clip_err(error);
+    let column = stage.column();
+    let error_column = stage.error_column();
     with(db, |conn| {
         conn.execute(
-            &format!("UPDATE {table} SET busy = 0, error = ?2 WHERE paper_id = ?1"),
+            &format!(
+                "UPDATE {table} SET busy = '', {column} = '{ST_FAIL}', {error_column} = ?2 WHERE paper_id = ?1"
+            ),
             params![paper_id, error],
         )?;
-        Ok(())
-    })
-}
-
-pub fn jobs_with_sync(db: &Db, sync: &str) -> Result<Vec<PaperJob>> {
-    with(db, |conn| {
-        let mut out = Vec::new();
-        for (pykm, name) in journal_keys(conn)? {
-            let table = table_name(&pykm)?;
-            if !table_exists(conn, &table)? {
-                continue;
-            }
-            let mut stmt = conn.prepare(&format!(
-                "SELECT paper_id, year, issue, title, href, dbcode, sync FROM {table} WHERE sync = ?1"
-            ))?;
-            let rows = stmt.query_map(params![sync], |row| {
-                Ok(PaperJob {
-                    pykm: pykm.clone(),
-                    name: name.clone(),
-                    paper_id: row.get(0)?,
-                    year: row.get(1)?,
-                    issue: row.get(2)?,
-                    title: row.get(3)?,
-                    href: row.get(4)?,
-                    dbcode: row.get(5)?,
-                    sync: row.get(6)?,
-                })
-            })?;
-            for row in rows {
-                out.push(row?);
-            }
-        }
-        Ok(out)
-    })
-}
-
-pub fn set_sync(db: &Db, pykm: &str, paper_id: &str, sync: &str) -> Result<()> {
-    let table = table_name(pykm)?;
-    with(db, |conn| {
-        let changed = conn.execute(
-            &format!("UPDATE {table} SET sync = ?1, error = '', busy = 0 WHERE paper_id = ?2"),
-            params![sync, paper_id],
-        )?;
-        if changed == 0 {
-            return Err(Error::msg(format!("没有这篇记录 {paper_id}")));
-        }
         Ok(())
     })
 }
@@ -630,19 +763,25 @@ pub fn set_sync(db: &Db, pykm: &str, paper_id: &str, sync: &str) -> Result<()> {
 pub fn release(db: &Db, pykm: &str, paper_id: &str) -> Result<()> {
     let table = table_name(pykm)?;
     with(db, |conn| {
-        conn.execute(&format!("UPDATE {table} SET busy = 0 WHERE paper_id = ?1"), [paper_id])?;
+        conn.execute(&format!("UPDATE {table} SET busy = '' WHERE paper_id = ?1"), [paper_id])?;
         Ok(())
     })
 }
 
-pub fn clear_errors(db: &Db) -> Result<()> {
+pub fn retry_stage(db: &Db, stage: Stage) -> Result<()> {
+    let column = stage.column();
+    let error = stage.error_column();
+    let extra = if stage == Stage::Pdf {
+        format!(" OR {column} = '{ST_NOPDF}'")
+    } else {
+        String::new()
+    };
     with(db, |conn| {
         for name in visible_tables(conn)? {
             conn.execute(
                 &format!(
-                    "UPDATE {name} SET error = '', busy = 0,
-                     sync = CASE WHEN sync = '无PDF' THEN '元数据' ELSE sync END
-                     WHERE error != '' OR sync = '无PDF'"
+                    "UPDATE {name} SET {column} = '{ST_QUEUE}', {error} = '', busy = ''
+                     WHERE {column} = '{ST_FAIL}'{extra}"
                 ),
                 [],
             )?;
@@ -651,54 +790,46 @@ pub fn clear_errors(db: &Db) -> Result<()> {
     })
 }
 
-fn claim_in(conn: &Connection, stages: &[&str]) -> Result<Option<PaperJob>> {
-    let journals = journal_keys(conn)?;
-    for (pykm, name) in journals {
+fn claim_one_stage(conn: &Connection, stage: Stage) -> Result<Option<PaperJob>> {
+    let column = stage.column();
+    for (pykm, name) in journal_keys(conn)? {
         let table = table_name(&pykm)?;
         if !table_exists(conn, &table)? {
             continue;
         }
-        for stage in stages {
-            if let Some(job) = claim_one(conn, &table, &pykm, &name, stage)? {
-                return Ok(Some(job));
+        let found = {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT paper_id, year, issue, title, href, dbcode, {column} FROM {table}
+                 WHERE {column} = '{ST_QUEUE}' AND busy = ''
+                 ORDER BY year DESC, paper_id DESC
+                 LIMIT 1"
+            ))?;
+            let mut rows = stmt.query([])?;
+            if let Some(row) = rows.next()? {
+                Some(PaperJob {
+                    pykm: pykm.clone(),
+                    name: if name.is_empty() { pykm.clone() } else { name },
+                    paper_id: row.get(0)?,
+                    year: row.get(1)?,
+                    issue: row.get(2)?,
+                    title: row.get(3)?,
+                    href: row.get(4)?,
+                    dbcode: row.get(5)?,
+                    state: row.get(6)?,
+                })
+            } else {
+                None
             }
+        };
+        if let Some(job) = found.clone() {
+            conn.execute(
+                &format!("UPDATE {table} SET busy = '{column}' WHERE paper_id = ?1"),
+                [&job.paper_id],
+            )?;
+            return Ok(Some(job));
         }
     }
     Ok(None)
-}
-
-fn claim_one(conn: &Connection, table: &str, pykm: &str, name: &str, stage: &str) -> Result<Option<PaperJob>> {
-    let found = {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT paper_id, year, issue, title, href, dbcode, sync FROM {table}
-             WHERE sync = ?1 AND busy = 0 AND error = ''
-             ORDER BY year DESC, paper_id DESC
-             LIMIT 1"
-        ))?;
-        let mut rows = stmt.query(params![stage])?;
-        if let Some(row) = rows.next()? {
-            Some(PaperJob {
-                pykm: pykm.to_string(),
-                name: if name.is_empty() { pykm.to_string() } else { name.to_string() },
-                paper_id: row.get(0)?,
-                year: row.get(1)?,
-                issue: row.get(2)?,
-                title: row.get(3)?,
-                href: row.get(4)?,
-                dbcode: row.get(5)?,
-                sync: row.get(6)?,
-            })
-        } else {
-            None
-        }
-    };
-    if let Some(job) = &found {
-        conn.execute(
-            &format!("UPDATE {table} SET busy = 1 WHERE paper_id = ?1"),
-            [&job.paper_id],
-        )?;
-    }
-    Ok(found)
 }
 
 fn journal_keys(conn: &Connection) -> Result<Vec<(String, String)>> {
@@ -726,8 +857,8 @@ fn counts(conn: &Connection, pykm: &str) -> Result<(i64, i64, i64)> {
     let row = conn.query_row(
         &format!(
             "SELECT count(*),
-                    count(CASE WHEN sync = '入库' THEN 1 END),
-                    count(CASE WHEN error != '' THEN 1 END)
+                    count(CASE WHEN idx = '{ST_DONE}' THEN 1 END),
+                    count(CASE WHEN meta_error != '' OR pdf_error != '' OR convert_error != '' OR idx_error != '' THEN 1 END)
              FROM {table}"
         ),
         [],
@@ -748,9 +879,11 @@ fn listed_years(conn: &Connection, navi_url: &str, pykm: &str) -> Result<Vec<Yea
         years.push(YearStat {
             year,
             papers: 0,
-            stored: 0,
+            meta_done: 0,
+            pdf_done: 0,
             nopdf: 0,
-            catalog: 0,
+            convert_done: 0,
+            index_done: 0,
         });
     }
     years.sort_by(|left, right| right.year.cmp(&left.year));
@@ -767,9 +900,11 @@ fn year_stats(conn: &Connection, pykm: &str) -> Result<Vec<YearStat>> {
     }
     let mut stmt = conn.prepare(&format!(
         "SELECT year, count(*),
-                count(CASE WHEN sync = '入库' THEN 1 END),
-                count(CASE WHEN sync = '无PDF' THEN 1 END),
-                count(CASE WHEN sync = '' THEN 1 END)
+                count(CASE WHEN meta = '{ST_DONE}' THEN 1 END),
+                count(CASE WHEN pdf = '{ST_DONE}' THEN 1 END),
+                count(CASE WHEN pdf = '{ST_NOPDF}' THEN 1 END),
+                count(CASE WHEN convert = '{ST_DONE}' THEN 1 END),
+                count(CASE WHEN idx = '{ST_DONE}' THEN 1 END)
          FROM {table}
          WHERE year > 0
          GROUP BY year
@@ -779,9 +914,11 @@ fn year_stats(conn: &Connection, pykm: &str) -> Result<Vec<YearStat>> {
         Ok(YearStat {
             year: row.get(0)?,
             papers: row.get(1)?,
-            stored: row.get(2)?,
-            nopdf: row.get(3)?,
-            catalog: row.get(4)?,
+            meta_done: row.get(2)?,
+            pdf_done: row.get(3)?,
+            nopdf: row.get(4)?,
+            convert_done: row.get(5)?,
+            index_done: row.get(6)?,
         })
     })?;
     let mut out = Vec::new();
@@ -812,11 +949,20 @@ fn create_paper_table(conn: &Connection, pykm: &str) -> Result<()> {
             title TEXT NOT NULL,
             href TEXT NOT NULL,
             dbcode TEXT NOT NULL,
-            sync TEXT NOT NULL DEFAULT '',
-            error TEXT NOT NULL DEFAULT '',
-            busy INTEGER NOT NULL DEFAULT 0
+            meta TEXT NOT NULL DEFAULT '',
+            pdf TEXT NOT NULL DEFAULT '',
+            convert TEXT NOT NULL DEFAULT '',
+            idx TEXT NOT NULL DEFAULT '',
+            meta_error TEXT NOT NULL DEFAULT '',
+            pdf_error TEXT NOT NULL DEFAULT '',
+            convert_error TEXT NOT NULL DEFAULT '',
+            idx_error TEXT NOT NULL DEFAULT '',
+            busy TEXT NOT NULL DEFAULT ''
          );
-         CREATE INDEX IF NOT EXISTS idx_{table}_sync ON {table} (sync, busy);"
+         CREATE INDEX IF NOT EXISTS idx_{table}_meta ON {table} (meta, busy);
+         CREATE INDEX IF NOT EXISTS idx_{table}_pdf ON {table} (pdf, busy);
+         CREATE INDEX IF NOT EXISTS idx_{table}_convert ON {table} (convert, busy);
+         CREATE INDEX IF NOT EXISTS idx_{table}_idx ON {table} (idx, busy);"
     ))?;
     Ok(())
 }

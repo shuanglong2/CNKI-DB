@@ -339,14 +339,67 @@ fn unpack(bytes: &[u8], dir: &Path) -> Result<MarkdownExport> {
     let markdown = read_entry(&mut archive, md_index)?;
     let text = String::from_utf8(markdown)
         .map_err(|err| Error::msg(format!("full.md 不是 UTF-8: {err}")))?;
-    let text = plain_markdown(&text);
+    let images = extract_images(&mut archive, dir)?;
+    let text = rewrite_images(&text);
     let md_path = dir.join("paper.md");
     std::fs::write(&md_path, &text).map_err(|err| Error::msg(format!("写 paper.md 失败: {err}")))?;
     Ok(MarkdownExport {
         path: md_path.to_string_lossy().into_owned(),
-        images: 0,
+        images,
         text_chars: i32::try_from(text.chars().count()).unwrap_or(i32::MAX),
     })
+}
+
+fn extract_images(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, dir: &Path) -> Result<i32> {
+    let image_dir = dir.join("images");
+    std::fs::create_dir_all(&image_dir).map_err(|err| Error::msg(format!("创建图片目录失败: {err}")))?;
+    let mut count = 0i32;
+    for index in 0..archive.len() {
+        let mut file = archive
+            .by_index(index)
+            .map_err(|err| Error::msg(format!("读取压缩包失败: {err}")))?;
+        if file.is_dir() {
+            continue;
+        }
+        let name = file
+            .enclosed_name()
+            .and_then(|path| path.file_name().map(|item| item.to_string_lossy().into_owned()));
+        let Some(name) = name else {
+            continue;
+        };
+        if !is_image_name(&name) || file.size() > ZIP_LIMIT as u64 {
+            continue;
+        }
+        let dest = image_dir.join(&name);
+        let mut out = std::fs::File::create(&dest).map_err(|err| Error::msg(format!("写图片失败: {err}")))?;
+        std::io::copy(&mut file, &mut out).map_err(|err| Error::msg(format!("写图片失败: {err}")))?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn is_image_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"]
+        .iter()
+        .any(|ext| name.ends_with(ext))
+}
+
+fn rewrite_images(text: &str) -> String {
+    static IMAGE: OnceLock<Regex> = OnceLock::new();
+    let image = IMAGE.get_or_init(|| Regex::new(r"!\[([^\]]*)\]\(([^)]+)\)").expect("image-link"));
+    image
+        .replace_all(text, |caps: &regex::Captures| {
+            let alt = caps.get(1).map(|item| item.as_str()).unwrap_or("");
+            let path = caps.get(2).map(|item| item.as_str()).unwrap_or("");
+            let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+            if is_image_name(name) {
+                format!("![{alt}](images/{name})")
+            } else {
+                caps.get(0).map(|item| item.as_str().to_string()).unwrap_or_default()
+            }
+        })
+        .into_owned()
 }
 
 pub fn plain_markdown(text: &str) -> String {

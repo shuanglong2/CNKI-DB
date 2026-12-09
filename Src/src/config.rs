@@ -23,6 +23,14 @@ pub struct Config {
     pub ocr: String,
     #[serde(default)]
     pub ocr_backends: Vec<OcrBackend>,
+    #[serde(default = "default_data_root")]
+    pub data_root: String,
+    #[serde(default)]
+    pub embed_url: String,
+    #[serde(default)]
+    pub rerank_url: String,
+    #[serde(default = "default_embed_dim")]
+    pub embed_dim: i32,
 }
 
 fn default_ocr_name() -> String {
@@ -35,6 +43,14 @@ fn default_ocr_url() -> String {
 
 fn default_protocol() -> String {
     "ddddocr".to_string()
+}
+
+fn default_data_root() -> String {
+    r"D:\Data\CNKI\Papers".to_string()
+}
+
+fn default_embed_dim() -> i32 {
+    1024
 }
 
 impl Default for OcrBackend {
@@ -54,6 +70,10 @@ impl Default for Config {
             pg_url: String::new(),
             ocr: String::new(),
             ocr_backends: Vec::new(),
+            data_root: default_data_root(),
+            embed_url: String::new(),
+            rerank_url: String::new(),
+            embed_dim: default_embed_dim(),
         };
         config.ensure_defaults();
         config
@@ -87,6 +107,15 @@ impl Config {
             backend.name = backend.name.trim().to_string();
             backend.url = backend.url.trim().trim_end_matches('/').to_string();
             backend.protocol = backend.protocol.trim().to_string();
+        }
+        if self.data_root.trim().is_empty() {
+            self.data_root = default_data_root();
+        }
+        self.data_root = self.data_root.trim().to_string();
+        self.embed_url = self.embed_url.trim().trim_end_matches('/').to_string();
+        self.rerank_url = self.rerank_url.trim().trim_end_matches('/').to_string();
+        if self.embed_dim <= 0 {
+            self.embed_dim = default_embed_dim();
         }
     }
 

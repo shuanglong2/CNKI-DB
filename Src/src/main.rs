@@ -13,6 +13,7 @@ mod mineru;
 mod ocr;
 mod paper;
 mod paths;
+mod rag;
 mod pg;
 mod search;
 mod session;
@@ -51,12 +52,16 @@ fn main() -> Result<()> {
     });
     let mineru_db = db.clone();
     tokio::spawn(async move {
-        worker::run_stage(mineru_db, worker::Stage::Mineru).await;
+        worker::run_stage(mineru_db, store::Stage::Convert).await;
+    });
+    let index_db = db.clone();
+    tokio::spawn(async move {
+        worker::run_stage(index_db, store::Stage::Index).await;
     });
     for id in 0..lane::META {
         let worker_db = db.clone();
         tokio::spawn(async move {
-            lane::scope(id, worker::run_stage(worker_db, worker::Stage::Meta)).await;
+            lane::scope(id, worker::run_stage(worker_db, store::Stage::Meta)).await;
         });
     }
     worker::spawn_pdf(db.clone());
@@ -64,19 +69,16 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-async fn prepare_database(db: &store::Db) -> Result<String> {
+async fn prepare_database(_db: &store::Db) -> Result<String> {
     let url = config::load()?.pg_url.trim().to_string();
     if url.is_empty() {
         return Err(Error::msg("config.json 里没有 pg_url"));
     }
     let mut pg = pg::Pg::connect(&url).await?;
     let rebuilt = pg.install().await?;
-    let filled = worker::repair(db, &mut pg).await?;
     if rebuilt {
-        logbuf::line(format!("新库已建好, 从本地写回 {filled} 篇"));
-        println!("rebuilt {filled}");
-    } else if filled > 0 {
-        logbuf::line(format!("补写了 {filled} 篇缺失的入库记录"));
+        logbuf::line("新库已建好");
+        println!("rebuilt");
     }
     pg.ping().await
 }
@@ -93,7 +95,7 @@ async fn check() -> Result<()> {
     let name = prepare_database(&db).await?;
     println!("postgres {name}");
     println!("tmp {}", paths::tmp_dir()?.display());
-    println!("data {}", paths::data_dir()?.display());
+    println!("data {}", paths::data_root()?.display());
     if !Path::new(&root).is_dir() {
         return Err(Error::msg("运行目录无效"));
     }

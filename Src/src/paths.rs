@@ -84,25 +84,31 @@ fn owned_task_dir(path: &Path) -> bool {
     uuid::Uuid::parse_str(name).is_ok()
 }
 
-pub fn paper_dir(pykm: &str, year: i32, filename: &str) -> Result<PathBuf> {
-    let year_name = if year > 0 {
-        year.to_string()
+pub fn data_root() -> Result<PathBuf> {
+    let configured = crate::config::load().map(|item| item.data_root).unwrap_or_default();
+    let root = if configured.trim().is_empty() {
+        PathBuf::from(r"D:\Data\CNKI\Papers")
     } else {
-        "0".to_string()
+        PathBuf::from(configured.trim())
     };
-    let dir = data_dir()?
-        .join(safe_component(pykm, "journal"))
-        .join(year_name)
-        .join(safe_component(filename, "paper"));
-    std::fs::create_dir_all(&dir).map_err(|err| Error::msg(format!("创建目录失败: {err}")))?;
-    Ok(dir)
+    ensure(root)
 }
 
-pub fn rel_to_runtime(path: &Path) -> String {
-    path.strip_prefix(runtime_dir())
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
+pub fn paper_rel(pykm: &str, year: i32, issue: &str, paper_id: &str) -> String {
+    let year_name = if year > 0 { year.to_string() } else { "0".to_string() };
+    format!(
+        "{}/{}/{}/{}",
+        safe_component(pykm, "journal"),
+        year_name,
+        safe_component(issue, "0"),
+        safe_component(paper_id, "paper")
+    )
+}
+
+pub fn paper_dir(pykm: &str, year: i32, issue: &str, paper_id: &str) -> Result<PathBuf> {
+    let dir = data_root()?.join(paper_rel(pykm, year, issue, paper_id));
+    std::fs::create_dir_all(&dir).map_err(|err| Error::msg(format!("创建目录失败: {err}")))?;
+    Ok(dir)
 }
 
 pub fn safe_component(value: &str, fallback: &str) -> String {
