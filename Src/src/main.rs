@@ -74,7 +74,7 @@ async fn prepare_database(_db: &store::Db) -> Result<String> {
     if url.is_empty() {
         return Err(Error::msg("config.json 里没有 pg_url"));
     }
-    let mut pg = pg::Pg::connect(&url).await?;
+    let pg = pg::Pg::connect(&url).await?;
     let rebuilt = pg.install().await?;
     if rebuilt {
         logbuf::line("新库已建好");

@@ -93,7 +93,6 @@ pub struct AddOutcome {
     pub name: String,
 }
 
-#[derive(Clone)]
 #[derive(Clone, Copy, Default)]
 pub struct StageTotals {
     pub queued: i64,
