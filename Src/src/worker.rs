@@ -127,6 +127,7 @@ async fn scan_one(db: &Db, req: &ScanRequest) -> Result<()> {
         format!("{from_year}-{to_year}")
     };
     let known = store::latest_issues(db, &req.navi_url, from_year, to_year)?;
+    let filled = store::filled_issues(db, &req.navi_url, from_year, to_year)?;
     let span_years = (to_year - from_year + 1) as usize;
     let mode = if known.is_empty() {
         "全量"
@@ -140,8 +141,8 @@ async fn scan_one(db: &Db, req: &ScanRequest) -> Result<()> {
     } else {
         logbuf::line(format!("开始{mode}扫描 {span}"));
     }
-    let catalog =
-        crate::catalog::collect(&req.navi_url, Some(from_year), Some(to_year), &known).await?;
+    let catalog = crate::catalog::collect(&req.navi_url, Some(from_year), Some(to_year), &known, &filled)
+        .await?;
     store::bind_journal(db, &req.navi_url, &catalog.pykm, &catalog.name)?;
     let added = store::upsert_papers(db, &catalog.pykm, &catalog.papers)?;
     logbuf::line(format!(

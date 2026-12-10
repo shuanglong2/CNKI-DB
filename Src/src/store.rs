@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -519,6 +519,44 @@ pub fn recent_failures(db: &Db, limit: usize) -> Result<Vec<FailItem>> {
         }
         items.truncate(limit);
         Ok(items)
+    })
+}
+
+pub fn filled_issues(db: &Db, navi_url: &str, from_year: i32, to_year: i32) -> Result<HashSet<(i32, String)>> {
+    with(db, |conn| {
+        let pykm: Option<String> = conn
+            .query_row(
+                "SELECT coalesce(pykm, '') FROM journals WHERE navi_url = ?1",
+                [navi_url],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let mut found = HashSet::new();
+        let Some(pykm) = pykm.filter(|item| !item.is_empty()) else {
+            return Ok(found);
+        };
+        let table = table_name(&pykm)?;
+        if !table_exists(conn, &table)? {
+            return Ok(found);
+        }
+        let mut stmt = conn.prepare(&format!(
+            "SELECT year, issue FROM {table} WHERE year BETWEEN ?1 AND ?2 AND issue != '' GROUP BY year, issue"
+        ))?;
+        let rows = stmt.query_map(params![from_year, to_year], |row| {
+            Ok((row.get::<_, i32>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (year, issue) = row?;
+            if year <= 0 || issue.is_empty() {
+                continue;
+            }
+            if let Ok(number) = issue.parse::<i32>() {
+                found.insert((year, number.to_string()));
+                found.insert((year, format!("{number:02}")));
+            }
+            found.insert((year, issue));
+        }
+        Ok(found)
     })
 }
 

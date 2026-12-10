@@ -49,6 +49,7 @@ pub async fn collect(
     from_year: Option<i32>,
     to_year: Option<i32>,
     known_issue: &HashMap<i32, String>,
+    filled: &HashSet<(i32, String)>,
 ) -> Result<Catalog> {
     let page_limit = if from_year.is_some() || to_year.is_some() { 40 } else { 8 };
     let (pykm, name, mut issues) = load_head(navi_url, from_year, to_year, page_limit).await?;
@@ -57,6 +58,9 @@ pub async fn collect(
             && to_year.is_none_or(|year| issue.year <= year);
         if !in_span {
             return false;
+        }
+        if !issue_filled(filled, issue.year, &issue.issue) {
+            return true;
         }
         match known_issue.get(&issue.year) {
             Some(floor) => !issue_older(&issue.issue, floor),
@@ -221,22 +225,61 @@ async fn first_issue_page(pykm: &str, issue: &IssueRef, referer: &str) -> Result
     let mut last_body = String::new();
     let mut last_err = None;
     for candidate in [2_i32, 1, 3] {
-        match request_issue(pykm, issue, 0, referer, candidate).await {
-            Ok(body) => {
-                if !parse_papers(&body, issue).is_empty() {
-                    return Ok((candidate, body));
-                }
-                last_body = body;
-                last_err = None;
+        let attempts = if candidate == 2 { 3 } else { 1 };
+        for attempt in 0..attempts {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
             }
-            Err(Error::Blocked) => return Err(Error::Blocked),
-            Err(err) => last_err = Some(err),
+            match request_issue(pykm, issue, 0, referer, candidate).await {
+                Ok(body) => {
+                    if catalog_ready(&body, issue) {
+                        return Ok((candidate, body));
+                    }
+                    last_body = body;
+                    last_err = None;
+                }
+                Err(Error::Blocked) => return Err(Error::Blocked),
+                Err(err) => {
+                    last_err = Some(err);
+                    break;
+                }
+            }
         }
     }
-    if last_err.is_none() {
-        return Ok((1, last_body));
+    if let Ok(dir) = paths::tmp_dir() {
+        if !last_body.is_empty() {
+            let _ = std::fs::write(dir.join("issue-last.html"), &last_body);
+        }
     }
-    Err(last_err.unwrap_or_else(|| Error::msg("年期页面没有打开")))
+    let count = article_count(&last_body).unwrap_or(0);
+    if count > 0 {
+        return Err(Error::msg(format!("目录写着 {count} 篇, 但没有解析到论文")));
+    }
+    Err(last_err.unwrap_or_else(|| Error::msg("这一期目录没有返回论文列表")))
+}
+
+fn catalog_ready(body: &str, issue: &IssueRef) -> bool {
+    if page_missing(body) {
+        return false;
+    }
+    if !parse_papers(body, issue).is_empty() {
+        return true;
+    }
+    matches!(article_count(body), Some(0))
+}
+
+fn article_count(body: &str) -> Option<i32> {
+    let patterns = [
+        r#"(?i)<input\b[^>]*\bid\s*=\s*["']articleCount["'][^>]*\bvalue\s*=\s*["'](\d+)["']"#,
+        r#"(?i)<input\b[^>]*\bvalue\s*=\s*["'](\d+)["'][^>]*\bid\s*=\s*["']articleCount["']"#,
+    ];
+    for pattern in patterns {
+        let re = Regex::new(pattern).expect("count");
+        if let Some(cap) = re.captures(body) {
+            return cap[1].parse().ok();
+        }
+    }
+    None
 }
 
 async fn request_issue(pykm: &str, issue: &IssueRef, page: i32, referer: &str, mode: i32) -> Result<String> {
@@ -414,7 +457,57 @@ fn parse_issues(html: &str) -> Vec<IssueRef> {
     if out.is_empty() {
         out.extend(issues_from_regex(html));
     }
+    apply_issue_tokens(html, &mut out);
     dedup_issues(out)
+}
+
+fn apply_issue_tokens(html: &str, issues: &mut [IssueRef]) {
+    let tokens = issue_tokens(html);
+    for issue in issues {
+        let Some(token) = tokens.get(&(issue.year, issue.issue.clone())) else {
+            continue;
+        };
+        if token.len() > issue.year_issue.len() {
+            issue.year_issue = token.clone();
+        }
+    }
+}
+
+fn issue_tokens(html: &str) -> HashMap<(i32, String), String> {
+    let patterns = [
+        r#"(?i)<a\b[^>]*?\bid\s*=\s*["']yq((?:19|20)\d{2})([0-9A-Za-z]{1,4})["'][^>]*?\bvalue\s*=\s*["']([^"']{20,})["']"#,
+        r#"(?i)<a\b[^>]*?\bvalue\s*=\s*["']([^"']{20,})["'][^>]*?\bid\s*=\s*["']yq((?:19|20)\d{2})([0-9A-Za-z]{1,4})["']"#,
+    ];
+    let mut out = HashMap::new();
+    for (index, pattern) in patterns.iter().enumerate() {
+        let re = Regex::new(pattern).expect("token");
+        for cap in re.captures_iter(html) {
+            let (year_text, issue_text, token) = if index == 0 {
+                (cap.get(1), cap.get(2), cap.get(3))
+            } else {
+                (cap.get(2), cap.get(3), cap.get(1))
+            };
+            let Some(year_text) = year_text else { continue };
+            let Some(issue_text) = issue_text else { continue };
+            let Some(token) = token else { continue };
+            let year: i32 = year_text.as_str().parse().unwrap_or(0);
+            let issue = pad_issue(issue_text.as_str());
+            if (1900..=2100).contains(&year) && !issue.is_empty() {
+                out.insert((year, issue), token.as_str().to_string());
+            }
+        }
+    }
+    out
+}
+
+fn issue_filled(filled: &HashSet<(i32, String)>, year: i32, issue: &str) -> bool {
+    if filled.contains(&(year, issue.to_string())) {
+        return true;
+    }
+    let Ok(number) = issue.parse::<i32>() else {
+        return false;
+    };
+    filled.contains(&(year, number.to_string())) || filled.contains(&(year, format!("{number:02}")))
 }
 
 fn year_of_dl(dl: ElementRef) -> i32 {
@@ -577,12 +670,18 @@ fn merge_issues(into: &mut Vec<IssueRef>, extra: Vec<IssueRef>) {
 }
 
 fn dedup_issues(items: Vec<IssueRef>) -> Vec<IssueRef> {
-    let mut seen = HashSet::new();
+    let mut index = HashMap::new();
     let mut out = Vec::new();
     for item in items {
-        if seen.insert((item.year, item.issue.clone())) {
-            out.push(item);
+        let key = (item.year, item.issue.clone());
+        if let Some(&pos) = index.get(&key) {
+            if item.year_issue.len() > out[pos].year_issue.len() {
+                out[pos].year_issue = item.year_issue;
+            }
+            continue;
         }
+        index.insert(key, out.len());
+        out.push(item);
     }
     out.sort_by(|a, b| b.year.cmp(&a.year).then_with(|| b.issue.cmp(&a.issue)));
     out
