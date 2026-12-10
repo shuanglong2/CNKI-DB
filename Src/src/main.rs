@@ -69,7 +69,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-async fn prepare_database(_db: &store::Db) -> Result<String> {
+async fn prepare_database(_db: &store::Db) -> Result<(String, bool)> {
     let url = config::load()?.pg_url.trim().to_string();
     if url.is_empty() {
         return Err(Error::msg("config.json 里没有 pg_url"));
@@ -78,9 +78,9 @@ async fn prepare_database(_db: &store::Db) -> Result<String> {
     let rebuilt = pg.install().await?;
     if rebuilt {
         logbuf::line("新库已建好");
-        println!("rebuilt");
     }
-    pg.ping().await
+    let name = pg.ping().await?;
+    Ok((name, rebuilt))
 }
 
 async fn check() -> Result<()> {
@@ -92,7 +92,10 @@ async fn check() -> Result<()> {
     let db = store::open()?;
     store::recover(&db)?;
     println!("sqlite {}", paths::meta_db().display());
-    let name = prepare_database(&db).await?;
+    let (name, rebuilt) = prepare_database(&db).await?;
+    if rebuilt {
+        println!("rebuilt");
+    }
     println!("postgres {name}");
     println!("tmp {}", paths::tmp_dir()?.display());
     println!("data {}", paths::data_root()?.display());
