@@ -647,6 +647,10 @@ fn settle(db: &Db, job: &PaperJob, stage: Stage, err: Error) -> Result<()> {
             store::release(db, &job.pykm, &job.paper_id)?;
             logbuf::line(err.to_string());
         }
+        (_, Error::Msg(text)) if text.contains("请求次数超限") || text.contains("分钟后再试") => {
+            store::release(db, &job.pykm, &job.paper_id)?;
+            logbuf::line(format!("{} 验证被限流, 回到队列", job.paper_id));
+        }
         (Stage::Pdf, Error::NotSubscribed) => finish_nopdf(db, job, "当前机构未订购 PDF")?,
         (Stage::Pdf, Error::Msg(text)) if text.contains("没有 PDF") => finish_nopdf(db, job, text)?,
         (Stage::Pdf, Error::Msg(text)) if text.contains("已被知网暂停") => {

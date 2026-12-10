@@ -1,5 +1,5 @@
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use cipher::block_padding::Pkcs7;
@@ -17,6 +17,113 @@ use crate::ocr::{self, BBox};
 const VERIFY_GET: &str = "https://kns.cnki.net/verify-api/get";
 const VERIFY_CHECK: &str = "https://kns.cnki.net/verify-api/web/check";
 const ATTEMPTS: u8 = 3;
+const VERIFY_GAP: Duration = Duration::from_millis(3000);
+
+struct VerifyGate {
+    next: Option<Instant>,
+    until: Option<Instant>,
+}
+
+fn verify_gate() -> &'static Mutex<VerifyGate> {
+    static GATE: Mutex<VerifyGate> = Mutex::new(VerifyGate { next: None, until: None });
+    &GATE
+}
+
+async fn before_verify() {
+    loop {
+        let wait = {
+            let mut gate = verify_gate().lock().unwrap_or_else(|err| err.into_inner());
+            let now = Instant::now();
+            let cool = gate.until.filter(|time| *time > now);
+            let pace = gate.next.filter(|time| *time > now);
+            let until = match (cool, pace) {
+                (Some(left), Some(right)) => Some(left.max(right)),
+                (Some(time), None) | (None, Some(time)) => Some(time),
+                (None, None) => None,
+            };
+            if let Some(until) = until {
+                until.saturating_duration_since(now)
+            } else {
+                gate.next = Some(now + VERIFY_GAP);
+                Duration::ZERO
+            }
+        };
+        if wait.is_zero() {
+            return;
+        }
+        tokio::time::sleep(wait).await;
+    }
+}
+
+fn rate_limited(err: &Error) -> bool {
+    let text = err.to_string();
+    text.contains("请求次数超限") || text.contains("分钟后再试")
+}
+
+fn wait_secs(text: &str) -> u64 {
+    let Some(mark) = text.find("分钟") else {
+        return 60;
+    };
+    let digits: String = text[..mark]
+        .chars()
+        .rev()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    digits.parse::<u64>().map(|mins| (mins.max(1) * 60).min(180)).unwrap_or(60)
+}
+
+fn arm_cooldown(err: &Error) -> Option<u64> {
+    let secs = wait_secs(&err.to_string());
+    let until = Instant::now() + Duration::from_secs(secs);
+    let mut gate = verify_gate().lock().unwrap_or_else(|err| err.into_inner());
+    let announce = gate.until.map(|old| until > old + Duration::from_secs(2)).unwrap_or(true);
+    if gate.until.map(|old| old < until).unwrap_or(true) {
+        gate.until = Some(until);
+    }
+    announce.then_some(secs)
+}
+
+macro_rules! solve_attempts {
+    ($kind:expr, $call:expr) => {{
+        async {
+            let kind: &str = $kind;
+            let mut last = Error::msg(format!("{kind}未通过"));
+            let mut attempt = 1u8;
+            let mut spared = false;
+            while attempt <= ATTEMPTS {
+                match $call.await {
+                    Ok(open) => {
+                        logbuf::line(format!("{kind}已通过"));
+                        return Ok(open);
+                    }
+                    Err(err) if rate_limited(&err) => {
+                        if let Some(secs) = arm_cooldown(&err) {
+                            logbuf::line(format!("{kind}请求过多, 暂停 {secs} 秒"));
+                        }
+                        if !spared {
+                            spared = true;
+                            last = err;
+                            continue;
+                        }
+                        return Err(Error::msg(format!("{kind}未通过: {err}")));
+                    }
+                    Err(err) => {
+                        logbuf::line(format!("{kind}第 {attempt} 次未通过: {err}"));
+                        last = err;
+                        attempt += 1;
+                        if attempt <= ATTEMPTS {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                    }
+                }
+            }
+            Err(Error::msg(format!("{kind}未通过: {last}")))
+        }
+    }};
+}
 
 struct Hit {
     text: String,
@@ -42,40 +149,21 @@ pub async fn pass_click_word(page: &str) -> Result<(String, String)> {
     } else {
         captcha_type.as_str()
     };
-    let mut last = Error::msg("点选验证未通过");
-    for attempt in 1..=ATTEMPTS {
-        match click_once(page, captcha_type, &ident, &captcha_id, &return_url).await {
-            Ok(open) => {
-                logbuf::line("点选验证已通过");
-                return Ok((open, captcha_id));
-            }
-            Err(err) => {
-                logbuf::line(format!("点选验证第 {attempt} 次未通过: {err}"));
-                last = err;
-            }
-        }
-    }
-    Err(Error::msg(format!("点选验证未通过: {last}")))
+    let open = solve_attempts!(
+        "点选验证",
+        click_once(page, captcha_type, &ident, &captcha_id, &return_url)
+    )
+    .await?;
+    Ok((open, captcha_id))
 }
 
 async fn pass_slide(page: &str, ident: &str, captcha_id: &str, return_url: &str) -> Result<(String, String)> {
-    let mut last = Error::msg("滑块验证未通过");
-    for attempt in 1..=ATTEMPTS {
-        match slide_once(page, ident, captcha_id, return_url).await {
-            Ok(open) => {
-                logbuf::line("滑块验证已通过");
-                return Ok((open, captcha_id.to_string()));
-            }
-            Err(err) => {
-                logbuf::line(format!("滑块验证第 {attempt} 次未通过: {err}"));
-                last = err;
-            }
-        }
-    }
-    Err(Error::msg(format!("滑块验证未通过: {last}")))
+    let open = solve_attempts!("滑块验证", slide_once(page, ident, captcha_id, return_url)).await?;
+    Ok((open, captcha_id.to_string()))
 }
 
 async fn slide_once(page: &str, ident: &str, captcha_id: &str, return_url: &str) -> Result<String> {
+    before_verify().await;
     let body = serde_json::json!({
         "captchaType": "blockPuzzle",
         "clientUid": client_uid(),
@@ -105,6 +193,7 @@ async fn slide_once(page: &str, ident: &str, captcha_id: &str, return_url: &str)
         "ident": ident,
         "returnUrl": return_url,
     });
+    before_verify().await;
     let checked = http::post_json_origin(VERIFY_CHECK, &check_body.to_string(), page, "https://kns.cnki.net").await?;
     let check: Value = serde_json::from_slice(&checked.body)
         .map_err(|_| Error::msg(format!("验证结果无法解析 (HTTP {})", checked.status)))?;
@@ -194,6 +283,7 @@ async fn click_once(
     captcha_id: &str,
     return_url: &str,
 ) -> Result<String> {
+    before_verify().await;
     let body = serde_json::json!({
         "captchaType": captcha_type,
         "clientUid": client_uid(),
@@ -248,6 +338,7 @@ async fn click_once(
         "ident": ident,
         "returnUrl": return_url,
     });
+    before_verify().await;
     let checked = http::post_json_origin(
         VERIFY_CHECK,
         &check_body.to_string(),
