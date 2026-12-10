@@ -33,10 +33,20 @@ impl From<rusqlite::Error> for Error {
 impl From<tokio_postgres::Error> for Error {
     fn from(err: tokio_postgres::Error) -> Self {
         let mut text = err.to_string();
+        if let Some(db) = err.as_db_error() {
+            let message = db.message();
+            if !text.contains(message) {
+                text.push_str(": ");
+                text.push_str(message);
+            }
+        }
         let mut source = std::error::Error::source(&err);
         while let Some(item) = source {
-            text.push_str(": ");
-            text.push_str(&item.to_string());
+            let piece = item.to_string();
+            if !text.contains(&piece) {
+                text.push_str(": ");
+                text.push_str(&piece);
+            }
             source = item.source();
         }
         Self::msg(text)

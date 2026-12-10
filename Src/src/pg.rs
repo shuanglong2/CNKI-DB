@@ -86,10 +86,24 @@ impl Pg {
         if version == SCHEMA_VERSION {
             return Ok(false);
         }
-        self.client
-            .batch_execute("CREATE EXTENSION IF NOT EXISTS vector")
-            .await
-            .map_err(|err| Error::msg(format!("PostgreSQL 没有 vector 扩展, 无法建立向量索引: {err}")))?;
+        let present: bool = self
+            .client
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector')",
+                &[],
+            )
+            .await?
+            .get(0);
+        if !present {
+            self.client
+                .batch_execute("CREATE EXTENSION vector")
+                .await
+                .map_err(|err| {
+                    Error::msg(format!(
+                        "PostgreSQL 没有 vector 扩展. 请用超级用户执行 CREATE EXTENSION vector: {err}"
+                    ))
+                })?;
+        }
         self.client
             .batch_execute(INSTALL_SQL)
             .await
