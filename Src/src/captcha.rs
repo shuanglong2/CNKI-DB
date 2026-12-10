@@ -125,11 +125,13 @@ macro_rules! solve_attempts {
     }};
 }
 
+#[allow(dead_code)]
 struct Hit {
     text: String,
     point: Point,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Serialize)]
 struct Point {
     x: i32,
@@ -141,23 +143,11 @@ pub async fn pass_click_word(page: &str) -> Result<(String, String)> {
     if captcha_type == "blockPuzzle" {
         return pass_slide(page, &ident, &captcha_id, &return_url).await;
     }
-    if !captcha_type.is_empty() && captcha_type != "clickWord" {
-        return Err(Error::msg(format!("遇到的是 {captcha_type} 验证, 目前不能自动通过")));
-    }
-    let captcha_type = if captcha_type.is_empty() {
-        "clickWord"
-    } else {
-        captcha_type.as_str()
-    };
-    let open = solve_attempts!(
-        "点选验证",
-        click_once(page, captcha_type, &ident, &captcha_id, &return_url)
-    )
-    .await?;
-    Ok((open, captcha_id))
+    Err(Error::msg("这一页仍是点选验证, 先回到队列"))
 }
 
 async fn pass_slide(page: &str, ident: &str, captcha_id: &str, return_url: &str) -> Result<(String, String)> {
+    let _ = http::get_once(page).await;
     let open = solve_attempts!("滑块验证", slide_once(page, ident, captcha_id, return_url)).await?;
     Ok((open, captcha_id.to_string()))
 }
@@ -182,7 +172,12 @@ async fn slide_once(page: &str, ident: &str, captcha_id: &str, return_url: &str)
     let data = &resp["data"];
     let background = decode_image(data["originalImageBase64"].as_str().unwrap_or(""))?;
     let piece = decode_image(data["jigsawImageBase64"].as_str().unwrap_or(""))?;
-    let x = slide_x(&background, &piece)?;
+    let x_px = slide_x(&background, &piece)?;
+    let width = image::load_from_memory(&background)
+        .map(|img| img.width())
+        .unwrap_or(310)
+        .max(1);
+    let x = ((310.0 * f64::from(x_px) / f64::from(width)).round() as i32).clamp(0, 309);
     let plain = format!(r#"{{"x":{x},"y":5}}"#);
     let point_json = encrypt_point(&plain, data["secretKey"].as_str().unwrap_or(""))?;
     let token = data["token"].as_str().unwrap_or("");
@@ -276,6 +271,7 @@ fn piece_edge(piece: &image::RgbaImage, x: u32, y: u32) -> bool {
     false
 }
 
+#[allow(dead_code)]
 async fn click_once(
     page: &str,
     captcha_type: &str,
@@ -470,6 +466,7 @@ fn decode_image(raw: &str) -> Result<Vec<u8>> {
     }
 }
 
+#[allow(dead_code)]
 async fn locate_points(image: &[u8], words: &[String]) -> Result<Vec<Point>> {
     let backend = config_backend()?;
     logbuf::line(format!("识别后端 {} {}", backend.name, backend.url));
@@ -525,10 +522,12 @@ async fn locate_points(image: &[u8], words: &[String]) -> Result<Vec<Point>> {
     Ok(points)
 }
 
+#[allow(dead_code)]
 fn config_backend() -> Result<crate::config::OcrBackend> {
     crate::config::load()?.active()
 }
 
+#[allow(dead_code)]
 fn target_charset(words: &[String]) -> String {
     let mut out = String::new();
     for word in words {
@@ -541,6 +540,7 @@ fn target_charset(words: &[String]) -> String {
     out
 }
 
+#[allow(dead_code)]
 fn crop_png(img: &DynamicImage, bbox: &BBox, width: u32, height: u32) -> Result<Vec<u8>> {
     let pad = 3u32;
     let x1 = bbox.x1.saturating_sub(pad);
@@ -558,6 +558,7 @@ fn crop_png(img: &DynamicImage, bbox: &BBox, width: u32, height: u32) -> Result<
     Ok(buf.into_inner())
 }
 
+#[allow(dead_code)]
 fn to_point(bbox: &BBox, width: u32, height: u32) -> Point {
     let cx = (f64::from(bbox.x1) + f64::from(bbox.x2)) / 2.0;
     let cy = (f64::from(bbox.y1) + f64::from(bbox.y2)) / 2.0;
@@ -569,10 +570,12 @@ fn to_point(bbox: &BBox, width: u32, height: u32) -> Point {
     }
 }
 
+#[allow(dead_code)]
 fn area(bbox: &BBox) -> u32 {
     bbox.x2.saturating_sub(bbox.x1).saturating_add(1) * bbox.y2.saturating_sub(bbox.y1).saturating_add(1)
 }
 
+#[allow(dead_code)]
 fn word_score(hit: &Hit, word: &str) -> f32 {
     if hit.text == word {
         1.0

@@ -526,13 +526,35 @@ fn absorb<'a>(
 }
 
 async fn absorb_inner(req: &Prepared, resp: CnkiResponse) -> Result<CnkiResponse> {
-    if req.url.contains("verify-api") || !req.follow || req.depth >= 3 {
+    if req.url.contains("verify-api") || !req.follow {
         return Ok(resp);
     }
     let Some(page) = challenge_url(&resp) else {
         return Ok(resp);
     };
-    logbuf::line("遇到人机验证, 正在识别");
+    if req.depth >= 4 {
+        return Err(Error::msg("这一页仍是点选验证, 先回到队列"));
+    }
+    if !slider_challenge(&page) {
+        logbuf::line("遇到点选验证, 不打验证接口, 稍后再取这一页");
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        return execute(
+            req.method,
+            &req.url,
+            &req.referer,
+            if req.content_type.is_empty() {
+                None
+            } else {
+                Some(req.content_type.as_str())
+            },
+            if req.body.is_empty() { None } else { Some(req.body.clone()) },
+            true,
+            req.limit,
+            req.depth + 1,
+        )
+        .await;
+    }
+    logbuf::line("遇到滑块验证, 正在识别");
     let (open_url, captcha_id) = captcha::pass_click_word(&page).await?;
     if req.method == "GET" {
         let dest = prefer_open(&open_url, &req.url, &captcha_id);
@@ -571,6 +593,14 @@ async fn absorb_inner(req: &Prepared, resp: CnkiResponse) -> Result<CnkiResponse
         req.depth + 1,
     )
     .await
+}
+
+fn slider_challenge(page: &str) -> bool {
+    if let Some(rest) = page.split("captchaType=").nth(1) {
+        let kind: String = rest.chars().take_while(|ch| ch.is_ascii_alphanumeric()).collect();
+        return kind == "blockPuzzle";
+    }
+    page.contains("向右滑动完成验证") && !page.contains("请依次点击")
 }
 
 fn challenge_url(resp: &CnkiResponse) -> Option<String> {
