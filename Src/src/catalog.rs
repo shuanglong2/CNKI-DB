@@ -670,8 +670,8 @@ fn merge_issues(into: &mut Vec<IssueRef>, extra: Vec<IssueRef>) {
 }
 
 fn dedup_issues(items: Vec<IssueRef>) -> Vec<IssueRef> {
-    let mut index = HashMap::new();
-    let mut out = Vec::new();
+    let mut index: HashMap<(i32, String), usize> = HashMap::new();
+    let mut out: Vec<IssueRef> = Vec::new();
     for item in items {
         let key = (item.year, item.issue.clone());
         if let Some(&pos) = index.get(&key) {
