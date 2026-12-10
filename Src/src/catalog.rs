@@ -87,23 +87,81 @@ pub async fn collect(
     logbuf::line(format!("{name} {pykm} 待读取 {} 个年期", issues.len()));
     let mut papers = Vec::new();
     let mut seen = HashSet::new();
-    for issue in &issues {
-        match fetch_issue(&pykm, issue, navi_url).await {
-            Ok(list) => {
-                let mut added = 0;
-                for paper in list {
-                    if seen.insert(paper.paper_id.clone()) {
-                        papers.push(paper);
-                        added += 1;
-                    }
+    let mut pending = Vec::new();
+    for (index, issue) in issues.iter().enumerate() {
+        match take_issue(&pykm, &name, issue, navi_url, &mut papers, &mut seen).await? {
+            IssueTake::Done => {}
+            IssueTake::Missing => pending.push(index),
+        }
+    }
+    if !pending.is_empty() {
+        logbuf::line(format!(
+            "{name} 有 {} 期没有目录, 重置这一年的指纹和会话后再取",
+            pending.len()
+        ));
+        let finger = crate::http::reset_fingerprint()?;
+        logbuf::line(format!("{name} 换用指纹 {finger}"));
+        session::refresh().await?;
+        let (_, _, fresh) = load_head(navi_url, from_year, to_year, page_limit).await?;
+        for index in pending {
+            let old = &issues[index];
+            let Some(issue) = fresh.iter().find(|item| item.year == old.year && item.issue == old.issue) else {
+                logbuf::line(format!(
+                    "{name} {} 年 {} 期失败: 重置后没有再找到这一期",
+                    old.year, old.issue
+                ));
+                continue;
+            };
+            match take_issue(&pykm, &name, issue, navi_url, &mut papers, &mut seen).await? {
+                IssueTake::Done => {}
+                IssueTake::Missing => {
+                    logbuf::line(format!(
+                        "{name} {} 年 {} 期失败: 这一期目录没有返回论文列表",
+                        issue.year, issue.issue
+                    ));
                 }
-                logbuf::line(format!("{name} {} 年 {} 期 {added} 篇", issue.year, issue.issue));
             }
-            Err(Error::Blocked) => return Err(Error::Blocked),
-            Err(err) => logbuf::line(format!("{name} {} 年 {} 期失败: {err}", issue.year, issue.issue)),
         }
     }
     Ok(Catalog { pykm, name, papers })
+}
+
+enum IssueTake {
+    Done,
+    Missing,
+}
+
+async fn take_issue(
+    pykm: &str,
+    name: &str,
+    issue: &IssueRef,
+    referer: &str,
+    papers: &mut Vec<ListedPaper>,
+    seen: &mut HashSet<String>,
+) -> Result<IssueTake> {
+    match fetch_issue(pykm, issue, referer).await {
+        Ok(list) => {
+            let mut added = 0;
+            for paper in list {
+                if seen.insert(paper.paper_id.clone()) {
+                    papers.push(paper);
+                    added += 1;
+                }
+            }
+            logbuf::line(format!("{name} {} 年 {} 期 {added} 篇", issue.year, issue.issue));
+            Ok(IssueTake::Done)
+        }
+        Err(Error::Blocked) => Err(Error::Blocked),
+        Err(err) if missing_catalog(&err) => Ok(IssueTake::Missing),
+        Err(err) => {
+            logbuf::line(format!("{name} {} 年 {} 期失败: {err}", issue.year, issue.issue));
+            Ok(IssueTake::Done)
+        }
+    }
+}
+
+fn missing_catalog(err: &Error) -> bool {
+    err.to_string().contains("这一期目录没有返回论文列表")
 }
 
 async fn load_head(
@@ -192,6 +250,32 @@ async fn load_head(
 }
 
 async fn fetch_issue(pykm: &str, issue: &IssueRef, referer: &str) -> Result<Vec<ListedPaper>> {
+    let mut last = Error::msg("这一期目录没有返回论文列表");
+    for attempt in 0..4 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        match fetch_issue_once(pykm, issue, referer).await {
+            Ok(list) => return Ok(list),
+            Err(Error::Blocked) => return Err(Error::Blocked),
+            Err(err) if missing_catalog(&err) => {
+                last = err;
+                if attempt + 1 < 4 {
+                    logbuf::line(format!(
+                        "{} 年 {} 期没有目录, {} 秒后重试",
+                        issue.year,
+                        issue.issue,
+                        1
+                    ));
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last)
+}
+
+async fn fetch_issue_once(pykm: &str, issue: &IssueRef, referer: &str) -> Result<Vec<ListedPaper>> {
     let (mode, first) = first_issue_page(pykm, issue, referer).await?;
     let mut found = Vec::new();
     let mut seen = HashSet::new();
@@ -225,25 +309,16 @@ async fn first_issue_page(pykm: &str, issue: &IssueRef, referer: &str) -> Result
     let mut last_body = String::new();
     let mut last_err = None;
     for candidate in [2_i32, 1, 3] {
-        let attempts = if candidate == 2 { 3 } else { 1 };
-        for attempt in 0..attempts {
-            if attempt > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-            }
-            match request_issue(pykm, issue, 0, referer, candidate).await {
-                Ok(body) => {
-                    if catalog_ready(&body, issue) {
-                        return Ok((candidate, body));
-                    }
-                    last_body = body;
-                    last_err = None;
+        match request_issue(pykm, issue, 0, referer, candidate).await {
+            Ok(body) => {
+                if catalog_ready(&body, issue) {
+                    return Ok((candidate, body));
                 }
-                Err(Error::Blocked) => return Err(Error::Blocked),
-                Err(err) => {
-                    last_err = Some(err);
-                    break;
-                }
+                last_body = body;
+                last_err = None;
             }
+            Err(Error::Blocked) => return Err(Error::Blocked),
+            Err(err) => last_err = Some(err),
         }
     }
     if let Ok(dir) = paths::tmp_dir() {

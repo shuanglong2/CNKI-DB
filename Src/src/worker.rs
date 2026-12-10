@@ -46,8 +46,37 @@ fn send_scan(req: ScanRequest) {
 
 pub async fn scan_loop(db: Db, mut rx: mpsc::UnboundedReceiver<ScanRequest>) {
     while let Some(req) = rx.recv().await {
-        if let Err(err) = scan_one(&db, &req).await {
-            logbuf::line(format!("扫描失败: {err}"));
+        let Some((from_year, to_year)) = req.years else {
+            if let Err(err) = preview_one(&db, &req.navi_url).await {
+                logbuf::line(format!("扫描失败: {err}"));
+            }
+            continue;
+        };
+        for year in from_year..=to_year {
+            let worker_db = db.clone();
+            let navi_url = req.navi_url.clone();
+            tokio::spawn(async move {
+                let id = match crate::lane::acquire_scan().await {
+                    Ok(id) => id,
+                    Err(err) => {
+                        logbuf::line(format!("{year} 年没有独立扫描通道: {err}"));
+                        return;
+                    }
+                };
+                let req = ScanRequest {
+                    navi_url,
+                    years: Some((year, year)),
+                };
+                let result = crate::lane::scope(id, async move {
+                    tokio::time::sleep(Duration::from_millis((id as u64 % 8) * 150)).await;
+                    scan_one(&worker_db, &req).await
+                })
+                .await;
+                crate::lane::release_scan(id);
+                if let Err(err) = result {
+                    logbuf::line(format!("{year} 年扫描失败: {err}"));
+                }
+            });
         }
     }
 }

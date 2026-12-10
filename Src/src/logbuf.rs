@@ -103,6 +103,8 @@ fn tag_color(tag: &str) -> &'static str {
         "\x1b[38;2;80;250;123m"
     } else if tag.contains("题录") {
         "\x1b[38;2;139;233;253m"
+    } else if tag.contains("扫描") {
+        "\x1b[38;2;255;184;108m"
     } else {
         "\x1b[38;2;189;147;249m"
     }

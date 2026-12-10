@@ -56,7 +56,16 @@ tokio::task_local! {
     static LANE: usize;
 }
 
+const SCAN_BASE: usize = 1_000;
+const SCAN_CAP: usize = 48;
+
+struct ScanSlot {
+    lane: &'static Lane,
+    busy: bool,
+}
+
 static SLOT: OnceLock<Vec<Lane>> = OnceLock::new();
+static SCANS: Mutex<Vec<ScanSlot>> = Mutex::new(Vec::new());
 
 fn slot() -> &'static Vec<Lane> {
     SLOT.get().expect("下载通道还没有初始化")
@@ -80,32 +89,86 @@ pub fn init() -> Result<()> {
         } else {
             ("下载", index - META + 1)
         };
-        list.push(Lane {
-            role,
-            slot: slot_no,
-            jar: Mutex::new(RawJar::new()),
-            institution: Mutex::new(String::new()),
-            http: Mutex::new(HttpId {
-                index: finger.index,
-                client: finger.client,
-                name: finger.name,
-                user_agent: finger.user_agent,
-                sec_ch_ua: finger.sec_ch_ua,
-                accept_language: finger.accept_language,
-            }),
-            uid: Mutex::new(uuid::Uuid::new_v4().to_string()),
-            pace: Mutex::new(Pace {
-                last_http: None,
-                last_pdf: None,
-            }),
-            view: Mutex::new(View {
-                phase: "空闲".to_string(),
-                paper: String::new(),
-                title: String::new(),
-            }),
-        });
+        list.push(make_lane(role, slot_no, finger));
     }
     install(list)
+}
+
+fn make_lane(role: &'static str, slot_no: usize, finger: http::FingerClient) -> Lane {
+    Lane {
+        role,
+        slot: slot_no,
+        jar: Mutex::new(RawJar::new()),
+        institution: Mutex::new(String::new()),
+        http: Mutex::new(HttpId {
+            index: finger.index,
+            client: finger.client,
+            name: finger.name,
+            user_agent: finger.user_agent,
+            sec_ch_ua: finger.sec_ch_ua,
+            accept_language: finger.accept_language,
+        }),
+        uid: Mutex::new(uuid::Uuid::new_v4().to_string()),
+        pace: Mutex::new(Pace {
+            last_http: None,
+            last_pdf: None,
+        }),
+        view: Mutex::new(View {
+            phase: "空闲".to_string(),
+            paper: String::new(),
+            title: String::new(),
+        }),
+    }
+}
+
+fn scan_wait() -> &'static tokio::sync::Notify {
+    static WAIT: OnceLock<tokio::sync::Notify> = OnceLock::new();
+    WAIT.get_or_init(tokio::sync::Notify::new)
+}
+
+pub async fn acquire_scan() -> Result<usize> {
+    loop {
+        if let Some(id) = take_scan()? {
+            return Ok(id);
+        }
+        scan_wait().notified().await;
+    }
+}
+
+fn take_scan() -> Result<Option<usize>> {
+    let mut scans = lock(&SCANS);
+    if let Some(pos) = scans.iter().position(|item| !item.busy) {
+        scans[pos].busy = true;
+        let id = SCAN_BASE + pos;
+        drop(scans);
+        clear_session(id);
+        reset_uid(id);
+        rotate(id)?;
+        return Ok(Some(id));
+    }
+    if scans.len() >= SCAN_CAP {
+        return Ok(None);
+    }
+    let finger = http::open_random(None)?;
+    let slot_no = scans.len() + 1;
+    let lane: &'static Lane = Box::leak(Box::new(make_lane("扫描", slot_no, finger)));
+    let id = SCAN_BASE + scans.len();
+    scans.push(ScanSlot { lane, busy: true });
+    Ok(Some(id))
+}
+
+pub fn release_scan(id: usize) {
+    if id < SCAN_BASE {
+        return;
+    }
+    clear_session(id);
+    let pos = id - SCAN_BASE;
+    let mut scans = lock(&SCANS);
+    if let Some(item) = scans.get_mut(pos) {
+        item.busy = false;
+    }
+    drop(scans);
+    scan_wait().notify_one();
 }
 
 pub async fn scope<T>(id: usize, fut: impl std::future::Future<Output = T>) -> T {
@@ -123,6 +186,11 @@ pub fn tag(id: usize) -> String {
 }
 
 fn lane(id: usize) -> &'static Lane {
+    if id >= SCAN_BASE {
+        let scans = lock(&SCANS);
+        let lane = scans[id - SCAN_BASE].lane;
+        return lane;
+    }
     &slot()[id]
 }
 
